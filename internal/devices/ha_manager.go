@@ -54,13 +54,14 @@ func (h *HADeviceManager) IsHADevice(deviceID string) bool {
 func (h *HADeviceManager) Set(deviceID string, attrs map[string]interface{}) error {
 	h.mu.RLock()
 	config, ok := h.configs[deviceID]
+	client := h.client
 	h.mu.RUnlock()
 
 	if !ok {
 		return fmt.Errorf("HA device not registered: %s", deviceID)
 	}
 
-	if !h.client.IsConnected() {
+	if !client.IsConnected() {
 		return fmt.Errorf("MQTT client not connected")
 	}
 
@@ -74,7 +75,7 @@ func (h *HADeviceManager) Set(deviceID string, attrs map[string]interface{}) err
 
 		logger.Debug("Publishing to HA device %s: %s = %s", deviceID, topic, string(payload))
 
-		token := h.client.Publish(topic, 0, false, payload)
+		token := client.Publish(topic, 0, false, payload)
 		if !token.WaitTimeout(5 * time.Second) {
 			return fmt.Errorf("publish timeout for %s.%s", deviceID, attr)
 		}

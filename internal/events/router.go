@@ -76,7 +76,10 @@ func (r *Router) findMQTTScripts(event *types.Event) []string {
 	// Convert MQTT topic to file path
 	// e.g., zigbee2mqtt/bedroom_light -> events/mqtt/zigbee2mqtt/bedroom_light
 	topicPath := strings.ReplaceAll(event.Topic, "/", string(os.PathSeparator))
-	basePath := filepath.Join(r.basePath, "events", "mqtt", topicPath)
+	basePath, ok := safeDir(filepath.Join(r.basePath, "events", "mqtt"), topicPath)
+	if !ok {
+		return scripts
+	}
 
 	// Look for scripts in this directory
 	scripts = append(scripts, r.findLuaFiles(basePath)...)
@@ -91,11 +94,17 @@ func (r *Router) findDeviceScripts(event *types.Event) []string {
 		return scripts
 	}
 
-	devicePath := filepath.Join(r.basePath, "events", "device", event.Device)
+	devicePath, ok := safeDir(filepath.Join(r.basePath, "events", "device"), event.Device)
+	if !ok {
+		return scripts
+	}
 
 	// If there's a specific attribute, look in that directory
 	if event.Attribute != "" {
-		attrPath := filepath.Join(devicePath, event.Attribute)
+		attrPath, ok := safeDir(devicePath, event.Attribute)
+		if !ok {
+			return scripts
+		}
 		logger.Debug("Looking for device scripts in: %s", attrPath)
 		scripts = append(scripts, r.findLuaFiles(attrPath)...)
 		// Don't look in generic device directory to avoid duplicates
@@ -112,7 +121,10 @@ func (r *Router) findDeviceScripts(event *types.Event) []string {
 func (r *Router) findTimeScripts(event *types.Event) []string {
 	var scripts []string
 
-	timePath := filepath.Join(r.basePath, "events", "time", event.Type)
+	timePath, ok := safeDir(filepath.Join(r.basePath, "events", "time"), event.Type)
+	if !ok {
+		return scripts
+	}
 	scripts = append(scripts, r.findLuaFiles(timePath)...)
 
 	return scripts
@@ -125,10 +137,25 @@ func (r *Router) findStateScripts(event *types.Event) []string {
 		return scripts
 	}
 
-	statePath := filepath.Join(r.basePath, "events", "state", event.Attribute)
+	statePath, ok := safeDir(filepath.Join(r.basePath, "events", "state"), event.Attribute)
+	if !ok {
+		return scripts
+	}
 	scripts = append(scripts, r.findLuaFiles(statePath)...)
 
 	return scripts
+}
+
+// safeDir joins path elements under base and rejects any result that
+// escapes base (e.g. an attribute name like "../../x" from a device payload).
+func safeDir(base string, elems ...string) (string, bool) {
+	joined := filepath.Join(append([]string{base}, elems...)...)
+	rel, err := filepath.Rel(base, joined)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		logger.Warn("Rejected event path outside %s: %v", base, elems)
+		return "", false
+	}
+	return joined, true
 }
 
 func (r *Router) findLuaFiles(dir string) []string {

@@ -2,14 +2,18 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"homescript-server/internal/logger"
 	"homescript-server/internal/storage"
 	"homescript-server/internal/types"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,12 +23,24 @@ import (
 	lua "github.com/yuin/gopher-lua"
 )
 
-// luaStateTracker tracks reference count for Lua states
+// maxNesting bounds nested script execution (device.call / DoSiblings).
+const maxNesting = 8
+
+// ErrStateClosed is returned when a timer fires for a Lua state that has
+// already been closed (e.g. its last timer was cancelled meanwhile).
+var ErrStateClosed = errors.New("lua state closed")
+
+// luaStateTracker tracks the lifetime of a Lua state.
+//
+// A state is referenced once by the script execution that created it and
+// once per pending timer created from it. It is closed when the last
+// reference is released. All access to the state (script body and timer
+// callbacks) happens under mu, so a state is never used concurrently and is
+// never closed while in use.
 type luaStateTracker struct {
-	state      *lua.LState
-	refCount   int
-	mutex      sync.Mutex
-	executeMux sync.Mutex // Protects concurrent execution in the same state
+	mu     sync.Mutex // serializes all use of the state
+	closed bool       // guarded by mu
+	refs   int        // guarded by Executor.trackersMutex
 }
 
 // Executor manages Lua script execution
@@ -34,8 +50,9 @@ type Executor struct {
 	scheduler     interface{} // Scheduler interface to avoid circular dependency
 	scriptTimeout time.Duration
 	configPath    string // Base path for config directory
+	httpClient    *http.Client
 	stateTrackers map[*lua.LState]*luaStateTracker
-	trackersMutex sync.RWMutex
+	trackersMutex sync.Mutex
 }
 
 // DeviceManager interface for device operations
@@ -46,104 +63,131 @@ type DeviceManager interface {
 
 // New creates a new Executor
 func New(store *storage.Storage, dm DeviceManager, configPath string) *Executor {
+	timeout := 5 * time.Second
 	return &Executor{
 		storage:       store,
 		deviceManager: dm,
 		scheduler:     nil,
-		scriptTimeout: 5 * time.Second,
+		scriptTimeout: timeout,
 		configPath:    configPath,
+		// Bounded so a hanging HTTP call cannot block a worker forever
+		// (the Lua timeout is not checked while inside a Go function).
+		httpClient:    &http.Client{Timeout: timeout},
 		stateTrackers: make(map[*lua.LState]*luaStateTracker),
 	}
 }
 
-// SetScheduler sets the scheduler reference (called after scheduler is created)
+// SetScheduler sets the scheduler reference. Must be called before any
+// script runs (i.e. before the worker pool and MQTT routing start).
 func (e *Executor) SetScheduler(sched interface{}) {
 	e.scheduler = sched
 }
 
-// addStateReference adds a reference to a Lua state
-func (e *Executor) addStateReference(L *lua.LState) {
+// trackState registers a new state with one reference (the creator's).
+func (e *Executor) trackState(L *lua.LState) *luaStateTracker {
 	e.trackersMutex.Lock()
 	defer e.trackersMutex.Unlock()
-
-	tracker, exists := e.stateTrackers[L]
-	if !exists {
-		tracker = &luaStateTracker{
-			state:    L,
-			refCount: 0,
-		}
-		e.stateTrackers[L] = tracker
-	}
-
-	tracker.mutex.Lock()
-	tracker.refCount++
-	tracker.mutex.Unlock()
-
-	logger.Debug("Lua state %p reference count increased to %d", L, tracker.refCount)
+	t := &luaStateTracker{refs: 1}
+	e.stateTrackers[L] = t
+	return t
 }
 
-// releaseStateReference releases a reference to a Lua state and closes it if no more references
-func (e *Executor) releaseStateReference(L *lua.LState) {
+// AcquireStateReference adds a reference to a tracked state (one per timer).
+func (e *Executor) AcquireStateReference(L *lua.LState) bool {
+	e.trackersMutex.Lock()
+	defer e.trackersMutex.Unlock()
+	t, ok := e.stateTrackers[L]
+	if !ok {
+		return false
+	}
+	t.refs++
+	logger.Debug("Lua state %p reference count increased to %d", L, t.refs)
+	return true
+}
+
+// dropReference decrements the reference count. When it reaches zero the
+// state is untracked and its tracker returned so the caller can close it.
+func (e *Executor) dropReference(L *lua.LState) *luaStateTracker {
 	e.trackersMutex.Lock()
 	defer e.trackersMutex.Unlock()
 
-	tracker, exists := e.stateTrackers[L]
-	if !exists {
+	t, ok := e.stateTrackers[L]
+	if !ok {
 		logger.Warn("Attempting to release non-tracked Lua state %p", L)
+		return nil
+	}
+	t.refs--
+	logger.Debug("Lua state %p reference count decreased to %d", L, t.refs)
+	if t.refs > 0 {
+		return nil
+	}
+	delete(e.stateTrackers, L)
+	return t
+}
+
+// closeState closes the state once nobody is using it.
+func closeState(L *lua.LState, t *luaStateTracker) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
 		return
 	}
+	t.closed = true
+	L.Close()
+	logger.Debug("Lua state %p closed", L)
+}
 
-	tracker.mutex.Lock()
-	tracker.refCount--
-	count := tracker.refCount
-	tracker.mutex.Unlock()
-
-	logger.Debug("Lua state %p reference count decreased to %d", L, count)
-
-	if count <= 0 {
-		// Check if there are active timers before closing
-		timerCount := L.GetGlobal("__timer_count__")
-		activeTimers := 0
-		if timerCount != lua.LNil {
-			if num, ok := timerCount.(lua.LNumber); ok {
-				activeTimers = int(num)
-			}
-		}
-
-		if activeTimers > 0 {
-			logger.Debug("Lua state %p has %d active timer(s), keeping tracker alive", L, activeTimers)
-			// Don't close or remove from tracking yet - timers still need it
-			return
-		}
-
-		L.Close()
-		delete(e.stateTrackers, L)
-		logger.Debug("Lua state %p closed and removed from tracking", L)
+// ReleaseStateReference releases a reference (used by the scheduler when a
+// timer finishes or is cancelled). It may be called while the state itself
+// is executing (timer.cancel from Lua), so closing happens asynchronously
+// once the state is idle.
+func (e *Executor) ReleaseStateReference(L *lua.LState) {
+	if t := e.dropReference(L); t != nil {
+		go closeState(L, t)
 	}
 }
 
-// ReleaseStateReference is public method for releasing Lua state reference (used by scheduler)
-func (e *Executor) ReleaseStateReference(L *lua.LState) {
-	e.releaseStateReference(L)
+// TrackedStates returns the number of live Lua states (diagnostics/tests).
+func TrackedStates(e *Executor) int {
+	e.trackersMutex.Lock()
+	defer e.trackersMutex.Unlock()
+	return len(e.stateTrackers)
 }
 
 // Execute runs a Lua script with the given event
 func (e *Executor) Execute(scriptPath string, event *types.Event) error {
-	ctx, cancel := context.WithTimeout(context.Background(), e.scriptTimeout)
+	return e.execute(context.Background(), nil, scriptPath, event)
+}
+
+// execute runs a script in a fresh state. parent bounds the run time of
+// nested executions; chain holds the scripts already executing above this one.
+func (e *Executor) execute(parent context.Context, chain []string, scriptPath string, event *types.Event) error {
+	if len(chain) >= maxNesting {
+		return fmt.Errorf("script nesting too deep (%d) at %s", len(chain), scriptPath)
+	}
+	for _, p := range chain {
+		if p == scriptPath {
+			return fmt.Errorf("recursive execution of %s", scriptPath)
+		}
+	}
+	chain = append(append([]string(nil), chain...), scriptPath)
+
+	ctx, cancel := context.WithTimeout(parent, e.scriptTimeout)
 	defer cancel()
 
 	L := lua.NewState()
+	tracker := e.trackState(L)
 
-	// Track this state with initial reference count of 1
-	e.addStateReference(L)
-
-	// NOTE: We do NOT defer release here!
-	// If timers are created, they will hold references and release when done.
-	// If no timers created, we need to release manually after script completes.
-	shouldRelease := true
+	// Hold the state lock for the whole script: timers created by this
+	// script cannot run their callbacks until the script body is done.
+	tracker.mu.Lock()
 	defer func() {
-		if shouldRelease {
-			e.releaseStateReference(L)
+		L.RemoveContext()
+		tracker.mu.Unlock()
+		// Release the creator's reference; timers created by the script
+		// keep the state alive until they finish or are cancelled.
+		if t := e.dropReference(L); t != nil {
+			closeState(L, t)
 		}
 	}()
 
@@ -152,9 +196,9 @@ func (e *Executor) Execute(scriptPath string, event *types.Event) error {
 
 	// Add config/lib to Lua package path for helper libraries
 	libPath := filepath.Join(e.configPath, "lib")
-	configLibPath := fmt.Sprintf("%s/?.lua;%s/?/init.lua", libPath, libPath)
-	if err := L.DoString(fmt.Sprintf(`package.path = package.path .. ";%s"`, configLibPath)); err != nil {
-		logger.Warn("Failed to set Lua package path: %v", err)
+	if pkg, ok := L.GetGlobal("package").(*lua.LTable); ok {
+		cur := lua.LVAsString(pkg.RawGetString("path"))
+		pkg.RawSetString("path", lua.LString(cur+";"+filepath.Join(libPath, "?.lua")+";"+filepath.Join(libPath, "?", "init.lua")))
 	}
 
 	// Preload color helpers
@@ -169,7 +213,7 @@ func (e *Executor) Execute(scriptPath string, event *types.Event) error {
 
 	// Load socket library for network operations (HTTP, TCP, UDP)
 	gluasocket.Preload(L)
-	L.PreloadModule("http", gluahttp.NewHttpModule(&http.Client{}).Loader)
+	L.PreloadModule("http", gluahttp.NewHttpModule(e.httpClient).Loader)
 
 	// Set SCRIPT_DIR global variable (directory of current script)
 	scriptDir := filepath.Dir(scriptPath)
@@ -179,36 +223,27 @@ func (e *Executor) Execute(scriptPath string, event *types.Event) error {
 	L.SetGlobal("SCRIPT_PATH", lua.LString(scriptPath))
 
 	// Register API functions
-	e.registerAPI(L, event)
+	e.registerAPI(L, event, chain)
 
 	// Register DoSiblings helper
-	e.registerDoSiblings(L, scriptPath, event)
+	e.registerDoSiblings(L, scriptPath, event, chain)
 
 	// Execute script
 	if err := L.DoFile(scriptPath); err != nil {
 		return fmt.Errorf("script execution failed: %w", err)
 	}
 
-	// Check if any timers were created during script execution
-	// If timers were created, they now own the reference - don't release here
-	timersCreated := L.GetGlobal("__timers_created__")
-	if timersCreated != lua.LNil && lua.LVAsBool(timersCreated) {
-		shouldRelease = false
-		logger.Debug("Lua state %p has active timers, not releasing from Execute", L)
-	}
-
 	return nil
 }
 
-// ExecuteCallback runs a serialized Lua callback function
+// ExecuteCallback runs a Lua callback (timer) in its state.
 func (e *Executor) ExecuteCallback(callback *lua.LFunction, L *lua.LState, timerID string) error {
 	return e.ExecuteCallbackWithPost(callback, L, timerID, nil)
 }
 
-// ExecuteCallbackWithPost runs a serialized Lua callback and an optional post hook
+// ExecuteCallbackWithPost runs a Lua callback and an optional post hook
 // under the same state lock.
 func (e *Executor) ExecuteCallbackWithPost(callback *lua.LFunction, L *lua.LState, timerID string, post func()) error {
-	// Safety checks
 	if callback == nil {
 		return fmt.Errorf("callback is nil for timer %s", timerID)
 	}
@@ -216,26 +251,26 @@ func (e *Executor) ExecuteCallbackWithPost(callback *lua.LFunction, L *lua.LStat
 		return fmt.Errorf("lua state is nil for timer %s", timerID)
 	}
 
-	// Lock the state to prevent concurrent access from multiple timer goroutines
-	e.trackersMutex.RLock()
+	e.trackersMutex.Lock()
 	tracker, exists := e.stateTrackers[L]
-	e.trackersMutex.RUnlock()
-
+	e.trackersMutex.Unlock()
 	if !exists {
-		return fmt.Errorf("lua state %p not tracked for timer %s", L, timerID)
+		return fmt.Errorf("timer %s: %w", timerID, ErrStateClosed)
 	}
 
-	// Acquire execution lock for this state
-	tracker.executeMux.Lock()
-	defer tracker.executeMux.Unlock()
+	// Serialize with the script body and other callbacks of this state.
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.closed {
+		return fmt.Errorf("timer %s: %w", timerID, ErrStateClosed)
+	}
 
 	logger.Debug("Timer %s acquired lock on Lua state %p", timerID, L)
 
 	ctx, cancel := context.WithTimeout(context.Background(), e.scriptTimeout)
 	defer cancel()
-
-	// Set timeout context
 	L.SetContext(ctx)
+	defer L.RemoveContext()
 
 	err := L.CallByParam(lua.P{
 		Fn:      callback,
@@ -243,20 +278,19 @@ func (e *Executor) ExecuteCallbackWithPost(callback *lua.LFunction, L *lua.LStat
 		Protect: true,
 	})
 
-	if err != nil {
-		return fmt.Errorf("timer %s callback error: %w", timerID, err)
-	}
-
 	if post != nil {
 		post()
 	}
 
-	logger.Debug("Timer %s released lock on Lua state %p", timerID, L)
+	if err != nil {
+		return fmt.Errorf("timer %s callback error: %w", timerID, err)
+	}
 
+	logger.Debug("Timer %s released lock on Lua state %p", timerID, L)
 	return nil
 }
 
-func (e *Executor) registerAPI(L *lua.LState, event *types.Event) {
+func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string) {
 	// Event table
 	eventTable := L.NewTable()
 	eventTable.RawSetString("source", lua.LString(event.Source))
@@ -290,7 +324,9 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event) {
 	deviceTable := L.NewTable()
 	L.SetField(deviceTable, "get", L.NewFunction(e.deviceGet))
 	L.SetField(deviceTable, "set", L.NewFunction(e.deviceSet))
-	L.SetField(deviceTable, "call", L.NewFunction(e.deviceCall))
+	L.SetField(deviceTable, "call", L.NewFunction(func(L *lua.LState) int {
+		return e.deviceCall(L, chain)
+	}))
 	L.SetGlobal("device", deviceTable)
 
 	// Log functions
@@ -315,14 +351,19 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event) {
 	L.SetGlobal("udp", udpTable)
 }
 
+// parentContext returns the context bounding nested executions started from L.
+func parentContext(L *lua.LState) context.Context {
+	if ctx := L.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 // registerDoSiblings registers the DoSiblings helper function
-func (e *Executor) registerDoSiblings(L *lua.LState, currentScript string, event *types.Event) {
-	// Create closure with current script path and event
+func (e *Executor) registerDoSiblings(L *lua.LState, currentScript string, event *types.Event, chain []string) {
 	doSiblings := L.NewFunction(func(L *lua.LState) int {
 		scriptDir := filepath.Dir(currentScript)
-		currentScriptName := filepath.Base(currentScript)
 
-		// Read directory
 		entries, err := os.ReadDir(scriptDir)
 		if err != nil {
 			logger.Error("DoSiblings: failed to read directory %s: %v", scriptDir, err)
@@ -332,27 +373,28 @@ func (e *Executor) registerDoSiblings(L *lua.LState, currentScript string, event
 
 		executed := 0
 		for _, entry := range entries {
-			if entry.IsDir() {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".lua") {
 				continue
 			}
 
-			name := entry.Name()
+			siblingPath := filepath.Join(scriptDir, entry.Name())
 
-			// Skip non-Lua files
-			if !strings.HasSuffix(name, ".lua") {
+			// Skip the current script and any script already running higher
+			// in the chain: a sibling that also calls DoSiblings would
+			// otherwise recurse forever.
+			running := false
+			for _, p := range chain {
+				if p == siblingPath {
+					running = true
+					break
+				}
+			}
+			if running {
 				continue
 			}
 
-			// Skip current script (avoid infinite recursion)
-			if name == currentScriptName {
-				continue
-			}
-
-			siblingPath := filepath.Join(scriptDir, name)
 			logger.Debug("DoSiblings: executing %s", siblingPath)
-
-			// Execute sibling script with same event
-			if err := e.Execute(siblingPath, event); err != nil {
+			if err := e.execute(parentContext(L), chain, siblingPath, event); err != nil {
 				logger.Error("DoSiblings: failed to execute %s: %v", siblingPath, err)
 			} else {
 				executed++
@@ -431,7 +473,17 @@ func (e *Executor) deviceSet(L *lua.LState) int {
 	return 0
 }
 
-func (e *Executor) deviceCall(L *lua.LState) int {
+// safeJoin joins elements under base and rejects results escaping base.
+func safeJoin(base string, elems ...string) (string, bool) {
+	joined := filepath.Join(append([]string{base}, elems...)...)
+	rel, err := filepath.Rel(base, joined)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return joined, true
+}
+
+func (e *Executor) deviceCall(L *lua.LState, chain []string) int {
 	id := L.CheckString(1)
 	action := L.CheckString(2)
 
@@ -445,8 +497,20 @@ func (e *Executor) deviceCall(L *lua.LState) int {
 		})
 	}
 
+	if action == "" || strings.ContainsAny(action, `/\`) {
+		logger.Error("Invalid action name: %q (device: %s)", action, id)
+		L.Push(lua.LFalse)
+		return 1
+	}
+
 	// Execute action script directly: config/events/device/{id}/actions/{action}.lua
-	scriptPath := filepath.Join(e.configPath, "events", "device", id, "actions", action+".lua")
+	devicesBase := filepath.Join(e.configPath, "events", "device")
+	scriptPath, ok := safeJoin(devicesBase, id, "actions", action+".lua")
+	if !ok {
+		logger.Error("Invalid device/action path (device: %s, action: %s)", id, action)
+		L.Push(lua.LFalse)
+		return 1
+	}
 
 	// Check if script exists
 	if _, err := os.Stat(scriptPath); os.IsNotExist(err) {
@@ -465,8 +529,8 @@ func (e *Executor) deviceCall(L *lua.LState) int {
 		Timestamp: time.Now(),
 	}
 
-	// Execute action script in new Lua state
-	if err := e.Execute(scriptPath, event); err != nil {
+	// Execute action script in a new Lua state, bounded by the caller's deadline
+	if err := e.execute(parentContext(L), chain, scriptPath, event); err != nil {
 		logger.Error("Failed to execute action %s on %s: %v", action, id, err)
 		L.Push(lua.LFalse)
 		return 1
@@ -610,6 +674,8 @@ func (e *Executor) toLuaValue(L *lua.LState, value interface{}) lua.LValue {
 
 func (e *Executor) fromLuaValue(value lua.LValue) interface{} {
 	switch v := value.(type) {
+	case *lua.LNilType:
+		return nil
 	case lua.LBool:
 		return bool(v)
 	case lua.LNumber:
@@ -617,35 +683,40 @@ func (e *Executor) fromLuaValue(value lua.LValue) interface{} {
 	case lua.LString:
 		return string(v)
 	case *lua.LTable:
-		// Try to detect if it's an array or object
-		maxN := 0
-		v.ForEach(func(key, val lua.LValue) {
-			if num, ok := key.(lua.LNumber); ok {
-				if int(num) > maxN {
-					maxN = int(num)
-				}
+		// A table is an array only if its keys are exactly 1..n.
+		n := v.Len()
+		count := 0
+		isArray := n > 0
+		v.ForEach(func(key, _ lua.LValue) {
+			count++
+			num, ok := key.(lua.LNumber)
+			if !ok || float64(num) != math.Trunc(float64(num)) || float64(num) < 1 || float64(num) > float64(n) {
+				isArray = false
 			}
 		})
-
-		if maxN > 0 {
-			// It's an array
-			arr := make([]interface{}, maxN)
-			v.ForEach(func(key, val lua.LValue) {
-				if num, ok := key.(lua.LNumber); ok {
-					arr[int(num)-1] = e.fromLuaValue(val)
-				}
-			})
+		if isArray && count == n {
+			arr := make([]interface{}, n)
+			for i := 1; i <= n; i++ {
+				arr[i-1] = e.fromLuaValue(v.RawGetInt(i))
+			}
 			return arr
-		} else {
-			// It's an object
-			obj := make(map[string]interface{})
-			v.ForEach(func(key, val lua.LValue) {
-				if str, ok := key.(lua.LString); ok {
-					obj[string(str)] = e.fromLuaValue(val)
-				}
-			})
-			return obj
 		}
+
+		// Object: string keys as-is, other keys stringified
+		obj := make(map[string]interface{})
+		v.ForEach(func(key, val lua.LValue) {
+			var k string
+			switch kv := key.(type) {
+			case lua.LString:
+				k = string(kv)
+			case lua.LNumber:
+				k = strconv.FormatFloat(float64(kv), 'f', -1, 64)
+			default:
+				k = key.String()
+			}
+			obj[k] = e.fromLuaValue(val)
+		})
+		return obj
 	default:
 		return value.String()
 	}
@@ -653,91 +724,68 @@ func (e *Executor) fromLuaValue(value lua.LValue) interface{} {
 
 // Timer functions
 
+type timerScheduler interface {
+	AddTimerCallback(id string, triggerTime time.Time, callback *lua.LFunction, state *lua.LState)
+}
+
+type recurringTimerScheduler interface {
+	AddRecurringTimerCallback(id string, interval time.Duration, callback *lua.LFunction, state *lua.LState)
+}
+
+// timerArgs parses ([id], callback) starting at argument 2.
+func timerArgs(L *lua.LState) (string, *lua.LFunction) {
+	if L.GetTop() >= 3 {
+		return L.CheckString(2), L.CheckFunction(3)
+	}
+	return fmt.Sprintf("timer_%d", time.Now().UnixNano()), L.CheckFunction(2)
+}
+
+// secondsToDuration converts a (possibly fractional) number of seconds.
+func secondsToDuration(seconds lua.LNumber) time.Duration {
+	return time.Duration(float64(seconds) * float64(time.Second))
+}
+
 // timerAfter schedules a timer to run after specified duration
 // Usage: timer.after(60, callback) or timer.after(60, "timer_id", callback)
 func (e *Executor) timerAfter(L *lua.LState) int {
-	if e.scheduler == nil {
+	sched, ok := e.scheduler.(timerScheduler)
+	if !ok {
 		logger.Warn("[LUA] Scheduler not available for timer.after")
 		L.Push(lua.LNil)
 		return 1
 	}
 
 	seconds := L.CheckNumber(1)
+	timerID, callback := timerArgs(L)
 
-	var timerID string
-	var callback *lua.LFunction
-
-	// Check if second arg is string (custom ID) or function (callback)
-	if L.GetTop() >= 3 {
-		// timer.after(seconds, "id", callback)
-		timerID = L.CheckString(2)
-		callback = L.CheckFunction(3)
-	} else {
-		// timer.after(seconds, callback) - auto-generate ID
-		callback = L.CheckFunction(2)
-		timerID = fmt.Sprintf("timer_%d", time.Now().UnixNano())
-	}
-
-	// Type assertion to get scheduler methods
-	type schedulerInterface interface {
-		AddTimerCallback(id string, triggerTime time.Time, callback *lua.LFunction, state *lua.LState)
-	}
-
-	if sched, ok := e.scheduler.(schedulerInterface); ok {
-		triggerTime := time.Now().Add(time.Duration(seconds) * time.Second)
-
-		// Increment timer counter for this state
-		timerCount := L.GetGlobal("__timer_count__")
-		count := 0
-		if timerCount != lua.LNil {
-			if num, ok := timerCount.(lua.LNumber); ok {
-				count = int(num)
-			}
-		}
-		count++
-		L.SetGlobal("__timer_count__", lua.LNumber(count))
-		L.SetGlobal("__timers_created__", lua.LTrue)
-
-		logger.Debug("Lua state %p now has %d active timer(s)", L, count)
-
-		sched.AddTimerCallback(timerID, triggerTime, callback, L)
-		L.Push(lua.LString(timerID))
-	} else {
-		logger.Error("[LUA] Scheduler type assertion failed")
+	// Each pending timer holds a reference that keeps the state alive.
+	if !e.AcquireStateReference(L) {
+		logger.Error("[LUA] timer.after: Lua state not tracked")
 		L.Push(lua.LNil)
+		return 1
 	}
-
+	sched.AddTimerCallback(timerID, time.Now().Add(secondsToDuration(seconds)), callback, L)
+	L.Push(lua.LString(timerID))
 	return 1
 }
 
 // timerAt schedules a timer at specific time (HH:MM format)
 // Usage: timer.at("17:30", callback) or timer.at("17:30", "timer_id", callback)
 func (e *Executor) timerAt(L *lua.LState) int {
-	if e.scheduler == nil {
+	sched, ok := e.scheduler.(timerScheduler)
+	if !ok {
 		logger.Warn("[LUA] Scheduler not available for timer.at")
 		L.Push(lua.LNil)
 		return 1
 	}
 
 	timeStr := L.CheckString(1)
-
-	var timerID string
-	var callback *lua.LFunction
-
-	// Check if second arg is string (custom ID) or function (callback)
-	if L.GetTop() >= 3 {
-		// timer.at("17:30", "id", callback)
-		timerID = L.CheckString(2)
-		callback = L.CheckFunction(3)
-	} else {
-		// timer.at("17:30", callback) - auto-generate ID
-		callback = L.CheckFunction(2)
-		timerID = fmt.Sprintf("timer_%d", time.Now().UnixNano())
-	}
+	timerID, callback := timerArgs(L)
 
 	// Parse HH:MM format
 	var hour, minute int
-	if _, err := fmt.Sscanf(timeStr, "%d:%d", &hour, &minute); err != nil {
+	if _, err := fmt.Sscanf(timeStr, "%d:%d", &hour, &minute); err != nil ||
+		hour < 0 || hour > 23 || minute < 0 || minute > 59 {
 		logger.Error("[LUA] Invalid time format: %s (expected HH:MM)", timeStr)
 		L.Push(lua.LNil)
 		return 1
@@ -746,93 +794,48 @@ func (e *Executor) timerAt(L *lua.LState) int {
 	now := time.Now()
 	triggerTime := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
 
-	// If time has passed today, schedule for tomorrow
-	if triggerTime.Before(now) {
-		triggerTime = triggerTime.Add(24 * time.Hour)
+	// If time has passed today, schedule for tomorrow (calendar day, DST-safe)
+	if !triggerTime.After(now) {
+		triggerTime = time.Date(now.Year(), now.Month(), now.Day()+1, hour, minute, 0, 0, now.Location())
 	}
 
-	type schedulerInterface interface {
-		AddTimerCallback(id string, triggerTime time.Time, callback *lua.LFunction, state *lua.LState)
-	}
-
-	if sched, ok := e.scheduler.(schedulerInterface); ok {
-		// Increment timer counter
-		timerCount := L.GetGlobal("__timer_count__")
-		count := 0
-		if timerCount != lua.LNil {
-			if num, ok := timerCount.(lua.LNumber); ok {
-				count = int(num)
-			}
-		}
-		count++
-		L.SetGlobal("__timer_count__", lua.LNumber(count))
-		L.SetGlobal("__timers_created__", lua.LTrue)
-
-		logger.Debug("Lua state %p now has %d active timer(s)", L, count)
-
-		sched.AddTimerCallback(timerID, triggerTime, callback, L)
-		L.Push(lua.LString(timerID))
-	} else {
-		logger.Error("[LUA] Scheduler type assertion failed")
+	if !e.AcquireStateReference(L) {
+		logger.Error("[LUA] timer.at: Lua state not tracked")
 		L.Push(lua.LNil)
+		return 1
 	}
-
+	sched.AddTimerCallback(timerID, triggerTime, callback, L)
+	L.Push(lua.LString(timerID))
 	return 1
 }
 
 // timerEvery creates a recurring timer
 // Usage: timer.every(300, callback) or timer.every(300, "timer_id", callback)
 func (e *Executor) timerEvery(L *lua.LState) int {
-	if e.scheduler == nil {
+	sched, ok := e.scheduler.(recurringTimerScheduler)
+	if !ok {
 		logger.Warn("[LUA] Scheduler not available for timer.every")
 		L.Push(lua.LNil)
 		return 1
 	}
 
 	seconds := L.CheckNumber(1)
+	timerID, callback := timerArgs(L)
 
-	var timerID string
-	var callback *lua.LFunction
-
-	// Check if second arg is string (custom ID) or function (callback)
-	if L.GetTop() >= 3 {
-		// timer.every(300, "id", callback)
-		timerID = L.CheckString(2)
-		callback = L.CheckFunction(3)
-	} else {
-		// timer.every(300, callback) - auto-generate ID
-		callback = L.CheckFunction(2)
-		timerID = fmt.Sprintf("timer_%d", time.Now().UnixNano())
-	}
-
-	type schedulerInterface interface {
-		AddRecurringTimerCallback(id string, interval time.Duration, callback *lua.LFunction, state *lua.LState)
-	}
-
-	if sched, ok := e.scheduler.(schedulerInterface); ok {
-		interval := time.Duration(seconds) * time.Second
-
-		// Increment timer counter
-		timerCount := L.GetGlobal("__timer_count__")
-		count := 0
-		if timerCount != lua.LNil {
-			if num, ok := timerCount.(lua.LNumber); ok {
-				count = int(num)
-			}
-		}
-		count++
-		L.SetGlobal("__timer_count__", lua.LNumber(count))
-		L.SetGlobal("__timers_created__", lua.LTrue)
-
-		logger.Debug("Lua state %p now has %d active timer(s)", L, count)
-
-		sched.AddRecurringTimerCallback(timerID, interval, callback, L)
-		L.Push(lua.LString(timerID))
-	} else {
-		logger.Error("[LUA] Scheduler type assertion failed")
+	interval := secondsToDuration(seconds)
+	if interval < time.Second {
+		logger.Error("[LUA] timer.every: interval must be at least 1 second, got %v", float64(seconds))
 		L.Push(lua.LNil)
+		return 1
 	}
 
+	if !e.AcquireStateReference(L) {
+		logger.Error("[LUA] timer.every: Lua state not tracked")
+		L.Push(lua.LNil)
+		return 1
+	}
+	sched.AddRecurringTimerCallback(timerID, interval, callback, L)
+	L.Push(lua.LString(timerID))
 	return 1
 }
 
@@ -877,6 +880,7 @@ func (e *Executor) timerList(L *lua.LState) int {
 
 	if sched, ok := e.scheduler.(schedulerInterface); ok {
 		timers := sched.ListTimers()
+		sort.Strings(timers)
 		table := L.NewTable()
 		for i, id := range timers {
 			table.RawSetInt(i+1, lua.LString(id))

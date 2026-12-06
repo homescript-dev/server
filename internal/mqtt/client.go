@@ -31,28 +31,39 @@ type Config struct {
 	Password string
 }
 
-// NewClient creates a new MQTT client
+// tokenTimeout bounds every wait on an MQTT token.
+const tokenTimeout = 10 * time.Second
+
+// NewClient creates a client, sets its routing and connects.
 func NewClient(cfg Config, router *events.Router, dm *devices.Manager) (*Client, error) {
+	c := New(cfg)
+	c.SetRouting(router, dm)
+	if err := c.Connect(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// New creates an MQTT client without connecting. Use SetRouting before
+// Connect so that subscriptions made on connect route events.
+func New(cfg Config) *Client {
 	// Disable MQTT library internal logging (we'll handle it ourselves)
 	mqtt.ERROR = log.New(io.Discard, "", 0)
 	mqtt.CRITICAL = log.New(io.Discard, "", 0)
 	mqtt.WARN = log.New(io.Discard, "", 0)
 
-	// Ensure broker URL has tcp:// prefix
+	// Ensure broker URL has a scheme
 	brokerURL := cfg.Broker
-	if !strings.HasPrefix(brokerURL, "tcp://") && !strings.HasPrefix(brokerURL, "ssl://") {
+	if !strings.Contains(brokerURL, "://") {
 		brokerURL = "tcp://" + brokerURL
 	}
 
 	mqttClient := &Client{
-		router:        router,
-		deviceManager: dm,
-		brokerURL:     brokerURL,
+		brokerURL: brokerURL,
 	}
 
 	opts := mqtt.NewClientOptions()
 
-	logger.Debug("Connecting to MQTT broker at %s...", brokerURL)
 	opts.AddBroker(brokerURL)
 	opts.SetClientID(cfg.ClientID)
 
@@ -67,21 +78,21 @@ func NewClient(cfg Config, router *events.Router, dm *devices.Manager) (*Client,
 	opts.SetWriteTimeout(10 * time.Second)
 	opts.SetPingTimeout(10 * time.Second)
 	opts.SetKeepAlive(60 * time.Second)
-	opts.SetCleanSession(false) // Persist session to keep subscriptions
+	// Clean session: subscriptions are re-established in OnConnect. A
+	// persistent session with a per-start client ID would leave an orphaned
+	// session on the broker after every restart.
+	opts.SetCleanSession(true)
 
+	// paho runs OnConnect in its own goroutine, so blocking here is fine.
 	opts.OnConnect = func(c mqtt.Client) {
 		logger.Info("MQTT connected")
 
-		// Resubscribe to all devices after reconnection
 		if mqttClient.deviceManager != nil {
-			go func() {
-				time.Sleep(100 * time.Millisecond) // Small delay to ensure connection is stable
-				if err := mqttClient.SubscribeToDevices(); err != nil {
-					logger.Error("Failed to resubscribe after reconnect: %v", err)
-				} else {
-					logger.Info("Resubscribed to all devices after reconnection")
-				}
-			}()
+			if err := mqttClient.SubscribeToDevices(); err != nil {
+				logger.Error("Failed to subscribe to devices: %v", err)
+			} else {
+				logger.Info("Subscribed to all devices")
+			}
 		}
 	}
 
@@ -94,29 +105,47 @@ func NewClient(cfg Config, router *events.Router, dm *devices.Manager) (*Client,
 		logger.Info("Reconnecting to MQTT broker...")
 	}
 
-	client := mqtt.NewClient(opts)
-	mqttClient.client = client
+	mqttClient.client = mqtt.NewClient(opts)
+	return mqttClient
+}
 
-	token := client.Connect()
+// SetRouting sets the event router and device manager. Must be called
+// before Connect.
+func (c *Client) SetRouting(router *events.Router, dm *devices.Manager) {
+	c.router = router
+	c.deviceManager = dm
+}
 
-	// Wait for connection with timeout
+// Connect connects to the broker.
+func (c *Client) Connect() error {
+	logger.Debug("Connecting to MQTT broker at %s...", c.brokerURL)
+	token := c.client.Connect()
+
 	if !token.WaitTimeout(15 * time.Second) {
-		return nil, fmt.Errorf("connection timeout after 15 seconds")
+		return fmt.Errorf("connection timeout after 15 seconds")
 	}
 
 	if token.Error() != nil {
-		return nil, fmt.Errorf("failed to connect to MQTT: %w", token.Error())
+		return fmt.Errorf("failed to connect to MQTT: %w", token.Error())
 	}
 
 	logger.Debug("MQTT connection established successfully")
+	return nil
+}
 
-	return mqttClient, nil
+// waitToken waits for a token with a bounded timeout.
+func waitToken(token mqtt.Token) error {
+	if !token.WaitTimeout(tokenTimeout) {
+		return fmt.Errorf("timed out after %v", tokenTimeout)
+	}
+	return token.Error()
 }
 
 // SubscribeToDevices subscribes to state topics for all devices
 func (c *Client) SubscribeToDevices() error {
 	devices := c.deviceManager.ListDevices()
 
+	failed := 0
 	for _, dev := range devices {
 		topic := dev.MQTT.StateTopic
 
@@ -126,15 +155,18 @@ func (c *Client) SubscribeToDevices() error {
 			continue
 		}
 
-		token := c.client.Subscribe(topic, 0, c.makeDeviceHandler(dev))
-		if token.Wait() && token.Error() != nil {
-			logger.Warn("Failed to subscribe to %s: %v", topic, token.Error())
+		if err := waitToken(c.client.Subscribe(topic, 0, c.makeDeviceHandler(dev))); err != nil {
+			logger.Warn("Failed to subscribe to %s: %v", topic, err)
+			failed++
 			continue
 		}
 
 		logger.Debug("Subscribed to device: %s (%s)", dev.ID, topic)
 	}
 
+	if failed > 0 {
+		return fmt.Errorf("failed to subscribe to %d device topic(s)", failed)
+	}
 	return nil
 }
 
@@ -266,9 +298,8 @@ func (c *Client) SubscribeToTopic(topic string) error {
 		c.router.RouteEvent(event)
 	}
 
-	token := c.client.Subscribe(topic, 0, handler)
-	if token.Wait() && token.Error() != nil {
-		return fmt.Errorf("failed to subscribe to %s: %w", topic, token.Error())
+	if err := waitToken(c.client.Subscribe(topic, 0, handler)); err != nil {
+		return fmt.Errorf("failed to subscribe to %s: %w", topic, err)
 	}
 
 	logger.Info("Subscribed to topic: %s", topic)
@@ -292,9 +323,8 @@ func (c *Client) Publish(topic string, payload interface{}) error {
 		}
 	}
 
-	token := c.client.Publish(topic, 0, false, data)
-	if token.Wait() && token.Error() != nil {
-		return fmt.Errorf("failed to publish: %w", token.Error())
+	if err := waitToken(c.client.Publish(topic, 0, false, data)); err != nil {
+		return fmt.Errorf("failed to publish: %w", err)
 	}
 
 	return nil
@@ -336,16 +366,10 @@ func (c *Client) handleFrigateSnapshot(dev *types.Device, topic string, payload 
 	c.router.RouteEvent(event)
 }
 
-// Disconnect closes the MQTT connection
+// Disconnect closes the MQTT connection.
+// Note: homeassistant/status belongs to Home Assistant itself (its birth/LWT
+// topic); this client must not publish "offline" there.
 func (c *Client) Disconnect() {
-	// Publish offline status before disconnecting (clean shutdown)
-	token := c.client.Publish("homeassistant/status", 1, true, "offline")
-	if token.WaitTimeout(1 * time.Second) {
-		if token.Error() != nil {
-			logger.Debug("Failed to publish offline status: %v", token.Error())
-		}
-	}
-
 	c.client.Disconnect(250)
 	logger.Debug("MQTT disconnected")
 }

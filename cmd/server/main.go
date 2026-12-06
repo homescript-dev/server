@@ -184,21 +184,14 @@ func runServer() error {
 	}()
 	logger.Debug("Storage initialized")
 
-	// Connect to MQTT first (without router/deviceManager)
+	// Create the MQTT client (not connected yet): the device manager needs it.
 	cfg := mqtt.Config{
 		Broker:   mqttBroker,
 		ClientID: "homescript-server-" + time.Now().Format("20060102150405"),
 		Username: mqttUser,
 		Password: mqttPass,
 	}
-
-	// Create MQTT client without router (will be set later)
-	mqttClient, err := mqtt.NewClient(cfg, nil, nil)
-	if err != nil {
-		return err
-	}
-	defer mqttClient.Disconnect()
-	logger.Info("MQTT connected")
+	mqttClient := mqtt.New(cfg)
 
 	// Initialize device manager with MQTT client
 	deviceManager := devices.New(mqttClient.GetInternalClient(), deviceConfig.Devices)
@@ -219,31 +212,10 @@ func runServer() error {
 	// Initialize executor with device manager and storage
 	exec := executor.New(store, deviceManager, configPath)
 	pool := executor.NewPool(exec, 10, 100)
-	pool.Start()
-	defer pool.Stop()
-	logger.Debug("Worker pool started with 10 workers")
 
 	// Initialize event router with worker pool
 	router := events.New(configPath, pool)
 	logger.Debug("Event router initialized")
-
-	// Recreate MQTT client with router and device manager
-	mqttClient.Disconnect()
-	mqttClient, err = mqtt.NewClient(cfg, router, deviceManager)
-	if err != nil {
-		return err
-	}
-	defer mqttClient.Disconnect()
-
-	// Update device manager's MQTT client to use the new connected one
-	deviceManager.SetClient(mqttClient.GetInternalClient())
-
-	logger.Debug("MQTT reconnected with event routing")
-
-	// Subscribe to device topics
-	if err := mqttClient.SubscribeToDevices(); err != nil {
-		return err
-	}
 
 	// Auto-detect location if coordinates not specified
 	schedulerLatitude := latitude
@@ -256,22 +228,35 @@ func runServer() error {
 			schedulerLongitude = loc.Longitude
 		} else {
 			logger.Warn("Failed to detect location from IP: %v", err)
-			logger.Warn("Using default sunrise/sunset times (06:30/18:30)")
+			logger.Warn("Sunrise/sunset events are disabled without coordinates")
 		}
 	}
 
-	// Initialize and start scheduler for time-based events
+	// Initialize scheduler for time-based events
 	sched := scheduler.New(router, scheduler.Config{
 		Latitude:  schedulerLatitude,
 		Longitude: schedulerLongitude,
 	})
 
-	// Connect executor and scheduler bidirectionally
+	// Wire executor and scheduler before any script can run.
 	exec.SetScheduler(sched)
 	sched.SetExecutor(exec)
 
+	// Shutdown runs in reverse: MQTT (stop new events) -> scheduler -> pool -> storage.
+	pool.Start()
+	defer pool.Stop()
+	logger.Debug("Worker pool started with 10 workers")
+
 	sched.Start()
 	defer sched.Stop()
+
+	// Connect last: device subscriptions are made in OnConnect and route
+	// events immediately.
+	mqttClient.SetRouting(router, deviceManager)
+	if err := mqttClient.Connect(); err != nil {
+		return err
+	}
+	defer mqttClient.Disconnect()
 
 	logger.Info("Server is running. Press Ctrl+C to stop.")
 

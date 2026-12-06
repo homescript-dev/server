@@ -23,6 +23,25 @@ type MQTTDiscovery struct {
 	zigbeeReceived       bool
 	frigateReceived      bool
 	homeAssistantDevices map[string]*homeAssistantEntity // Track HA entities by topic
+	zigbeeIDs            map[string]bool                 // device IDs that came from zigbee2mqtt
+}
+
+// tokenTimeout bounds every wait on an MQTT token.
+const tokenTimeout = 10 * time.Second
+
+func waitToken(token mqtt.Token) error {
+	if !token.WaitTimeout(tokenTimeout) {
+		return fmt.Errorf("timed out after %v", tokenTimeout)
+	}
+	return token.Error()
+}
+
+// notifyChange invokes onChange. Must be called without holding d.mu
+// (onChange typically calls GetDevices, which takes d.mu).
+func (d *MQTTDiscovery) notifyChange() {
+	if d.onChange != nil {
+		d.onChange(d.GetDevices())
+	}
 }
 
 // homeAssistantEntity tracks a Home Assistant discovered entity
@@ -40,6 +59,7 @@ func New(client mqtt.Client) *MQTTDiscovery {
 		client:               client,
 		devices:              make(map[string]*types.Device),
 		homeAssistantDevices: make(map[string]*homeAssistantEntity),
+		zigbeeIDs:            make(map[string]bool),
 	}
 }
 
@@ -59,31 +79,27 @@ func (d *MQTTDiscovery) Start() error {
 
 	// Subscribe to Zigbee2MQTT devices
 	logger.Debug("Subscribing to zigbee2mqtt/bridge/devices...")
-	token := d.client.Subscribe("zigbee2mqtt/bridge/devices", 0, d.handleDevices)
-	if token.Wait() && token.Error() != nil {
-		return fmt.Errorf("failed to subscribe to zigbee2mqtt: %w", token.Error())
+	if err := waitToken(d.client.Subscribe("zigbee2mqtt/bridge/devices", 0, d.handleDevices)); err != nil {
+		return fmt.Errorf("failed to subscribe to zigbee2mqtt: %w", err)
 	}
 
 	// Request current device list
-	token = d.client.Publish("zigbee2mqtt/bridge/config/devices/get", 0, false, "")
-	if token.Wait() && token.Error() != nil {
-		return fmt.Errorf("failed to request zigbee2mqtt devices: %w", token.Error())
+	if err := waitToken(d.client.Publish("zigbee2mqtt/bridge/config/devices/get", 0, false, "")); err != nil {
+		return fmt.Errorf("failed to request zigbee2mqtt devices: %w", err)
 	}
 
 	// Subscribe to Frigate camera activity for instant camera discovery
 	logger.Debug("Subscribing to frigate/camera_activity...")
-	token = d.client.Subscribe("frigate/camera_activity", 0, d.handleFrigateCameraActivity)
-	if token.Wait() && token.Error() != nil {
-		logger.Debug("Failed to subscribe to frigate/camera_activity (Frigate not available?): %v", token.Error())
+	if err := waitToken(d.client.Subscribe("frigate/camera_activity", 0, d.handleFrigateCameraActivity)); err != nil {
+		logger.Debug("Failed to subscribe to frigate/camera_activity (Frigate not available?): %v", err)
 	} else {
 		logger.Debug("Successfully subscribed to frigate/camera_activity for camera discovery")
 
 		// Trigger Frigate to send camera_activity immediately
 		// According to docs: frigate/onConnect triggers immediate frigate/camera_activity response
 		logger.Debug("Publishing to frigate/onConnect to trigger immediate camera_activity...")
-		token = d.client.Publish("frigate/onConnect", 0, false, "ON")
-		if token.Wait() && token.Error() != nil {
-			logger.Debug("Failed to trigger frigate/onConnect: %v", token.Error())
+		if err := waitToken(d.client.Publish("frigate/onConnect", 0, false, "ON")); err != nil {
+			logger.Debug("Failed to trigger frigate/onConnect: %v", err)
 		} else {
 			logger.Debug("Successfully triggered frigate/onConnect with 'ON'")
 		}
@@ -96,27 +112,25 @@ func (d *MQTTDiscovery) Start() error {
 
 	// Subscribe to 5-part format
 	logger.Debug("Subscribing to homeassistant/+/+/+/config (5-part format)...")
-	token = d.client.Subscribe("homeassistant/+/+/+/config", 0, d.handleHomeAssistantDiscovery)
-	if token.Wait() && token.Error() != nil {
-		logger.Debug("Failed to subscribe to HA discovery 5-part format: %v", token.Error())
+	if err := waitToken(d.client.Subscribe("homeassistant/+/+/+/config", 0, d.handleHomeAssistantDiscovery)); err != nil {
+		logger.Debug("Failed to subscribe to HA discovery 5-part format: %v", err)
 	} else {
 		logger.Debug("Successfully subscribed to HA discovery (5-part)")
 	}
 
 	// Subscribe to 4-part format (simplified)
 	logger.Debug("Subscribing to homeassistant/+/+/config (4-part format)...")
-	token = d.client.Subscribe("homeassistant/+/+/config", 0, d.handleHomeAssistantDiscovery)
-	if token.Wait() && token.Error() != nil {
-		logger.Debug("Failed to subscribe to HA discovery 4-part format: %v", token.Error())
+	if err := waitToken(d.client.Subscribe("homeassistant/+/+/config", 0, d.handleHomeAssistantDiscovery)); err != nil {
+		logger.Debug("Failed to subscribe to HA discovery 4-part format: %v", err)
 	} else {
 		logger.Debug("Successfully subscribed to HA discovery (4-part)")
 
-		// Publish birth message to announce our presence
-		// This tells HA-aware devices that we're online and ready
+		// Publish an "online" birth message so HA-aware devices re-announce
+		// their discovery configs. Not retained: homeassistant/status is
+		// Home Assistant's own status topic and we must not leave state there.
 		logger.Debug("Publishing birth message to homeassistant/status...")
-		token = d.client.Publish("homeassistant/status", 1, true, "online")
-		if token.Wait() && token.Error() != nil {
-			logger.Debug("Failed to publish birth message: %v", token.Error())
+		if err := waitToken(d.client.Publish("homeassistant/status", 1, false, "online")); err != nil {
+			logger.Debug("Failed to publish birth message: %v", err)
 		} else {
 			logger.Debug("Successfully published birth message")
 		}
@@ -134,6 +148,7 @@ func (d *MQTTDiscovery) Discover(timeout time.Duration) []*types.Device {
 	}
 
 	logger.Debug("Discovering devices (timeout: %v)...", timeout)
+	overallDeadline := time.Now().Add(timeout)
 
 	// Wait for Zigbee2MQTT devices (usually responds in 1-2 seconds)
 	zigbeeTimeout := 5 * time.Second
@@ -158,8 +173,8 @@ func (d *MQTTDiscovery) Discover(timeout time.Duration) []*types.Device {
 	// frigate/camera_activity is published immediately in response to frigate/onConnect
 	// so we only need to wait a few seconds
 	frigateTimeout := 5 * time.Second
-	remaining := time.Until(time.Now().Add(timeout))
-	if remaining > 0 && remaining < frigateTimeout {
+	remaining := time.Until(overallDeadline)
+	if remaining < frigateTimeout {
 		frigateTimeout = remaining
 	}
 
@@ -192,8 +207,8 @@ func (d *MQTTDiscovery) Discover(timeout time.Duration) []*types.Device {
 	// HA devices publish their config once with retained flag, so we should receive them
 	// within a second or two after subscribing
 	haTimeout := 3 * time.Second
-	remaining = time.Until(time.Now().Add(timeout))
-	if remaining > 0 && remaining < haTimeout {
+	remaining = time.Until(overallDeadline)
+	if remaining < haTimeout {
 		haTimeout = remaining
 	}
 
@@ -289,7 +304,12 @@ func (d *MQTTDiscovery) handleDevices(_ mqtt.Client, msg mqtt.Message) {
 	}
 
 	d.mu.Lock()
-	d.devices = make(map[string]*types.Device)
+	// Replace only the devices that came from zigbee2mqtt; Frigate and
+	// Home Assistant devices discovered meanwhile must be kept.
+	for id := range d.zigbeeIDs {
+		delete(d.devices, id)
+	}
+	d.zigbeeIDs = make(map[string]bool)
 
 	for _, z2mDev := range z2mDevices {
 		// Skip coordinator and devices without definition
@@ -299,16 +319,16 @@ func (d *MQTTDiscovery) handleDevices(_ mqtt.Client, msg mqtt.Message) {
 
 		dev := d.convertToDevice(z2mDev)
 		d.devices[dev.ID] = dev
+		d.zigbeeIDs[dev.ID] = true
 	}
 
 	d.zigbeeReceived = true
+	zigbeeCount := len(d.zigbeeIDs)
 	d.mu.Unlock()
 
-	logger.Debug("Discovered %d Zigbee2MQTT device(s)", len(d.devices))
+	logger.Debug("Discovered %d Zigbee2MQTT device(s)", zigbeeCount)
 
-	if d.onChange != nil {
-		d.onChange(d.GetDevices())
-	}
+	d.notifyChange()
 }
 
 func (d *MQTTDiscovery) convertToDevice(z2m types.Zigbee2MQTTDevice) *types.Device {
@@ -454,7 +474,6 @@ func (d *MQTTDiscovery) handleFrigateStats(_ mqtt.Client, msg mqtt.Message) {
 	logger.Debug("Parsed Frigate stats, found %d camera(s)", len(stats.Cameras))
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
 
 	// Convert each camera to a Device
 	for cameraName := range stats.Cameras {
@@ -474,10 +493,9 @@ func (d *MQTTDiscovery) handleFrigateStats(_ mqtt.Client, msg mqtt.Message) {
 	}
 
 	d.frigateReceived = true
+	d.mu.Unlock()
 
-	if d.onChange != nil {
-		d.onChange(d.GetDevices())
-	}
+	d.notifyChange()
 }
 
 func (d *MQTTDiscovery) handleFrigateCameraActivity(_ mqtt.Client, msg mqtt.Message) {
@@ -492,7 +510,6 @@ func (d *MQTTDiscovery) handleFrigateCameraActivity(_ mqtt.Client, msg mqtt.Mess
 	logger.Debug("Parsed Frigate camera_activity, found %d camera(s)", len(cameraActivity))
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
 
 	// Convert each camera to a Device
 	for cameraName := range cameraActivity {
@@ -512,10 +529,9 @@ func (d *MQTTDiscovery) handleFrigateCameraActivity(_ mqtt.Client, msg mqtt.Mess
 	}
 
 	d.frigateReceived = true
+	d.mu.Unlock()
 
-	if d.onChange != nil {
-		d.onChange(d.GetDevices())
-	}
+	d.notifyChange()
 }
 
 // handleHomeAssistantDiscovery processes Home Assistant MQTT Discovery messages
@@ -565,7 +581,6 @@ func (d *MQTTDiscovery) handleHomeAssistantDiscovery(_ mqtt.Client, msg mqtt.Mes
 	logger.Debug("Discovered HA entity: %s (name=%s, unique_id=%s)", topic, config.Name, config.UniqueID)
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
 
 	// Create internal device ID - prefer unique_id, fallback to object_id/node_id
 	var deviceID string
@@ -654,18 +669,17 @@ func (d *MQTTDiscovery) handleHomeAssistantDiscovery(_ mqtt.Client, msg mqtt.Mes
 	}
 
 	logger.Debug("HA device %s now has %d actions", deviceID, len(dev.Actions))
+	d.mu.Unlock()
 
-	if d.onChange != nil {
-		d.onChange(d.GetDevices())
-	}
+	d.notifyChange()
 }
 
 func (d *MQTTDiscovery) removeHomeAssistantDevice(topic string) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 
 	entity, exists := d.homeAssistantDevices[topic]
 	if !exists {
+		d.mu.Unlock()
 		return
 	}
 
@@ -680,14 +694,16 @@ func (d *MQTTDiscovery) removeHomeAssistantDevice(topic string) {
 		}
 	}
 
-	if !hasOtherEntities {
-		delete(d.devices, deviceID)
-		logger.Debug("Removed HA device: %s", deviceID)
-
-		if d.onChange != nil {
-			d.onChange(d.GetDevices())
-		}
+	if hasOtherEntities {
+		d.mu.Unlock()
+		return
 	}
+
+	delete(d.devices, deviceID)
+	d.mu.Unlock()
+	logger.Debug("Removed HA device: %s", deviceID)
+
+	d.notifyChange()
 }
 
 func mapHAComponentToType(component string) string {
