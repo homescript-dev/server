@@ -1,12 +1,15 @@
 package scheduler
 
 import (
+	"errors"
 	"fmt"
 	"homescript-server/internal/events"
+	executorpkg "homescript-server/internal/executor"
 	"homescript-server/internal/logger"
 	"homescript-server/internal/types"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,16 +23,22 @@ type Scheduler struct {
 	executor    interface{} // Executor interface to avoid circular dependency
 	stopChan    chan struct{}
 	wg          sync.WaitGroup
+	callbackWG  sync.WaitGroup // running timer callbacks
 	location    *time.Location
 	latitude    float64
 	longitude   float64
-	lastMinute  int
-	lastHour    int
+	lastMinute  time.Time // start of the last minute whose events were processed
 	lastDay     int
 	sunriseTime time.Time
 	sunsetTime  time.Time
 	timers      map[string]*Timer
 	timersMutex sync.RWMutex
+}
+
+// timerExecutor is the part of the executor the scheduler needs.
+type timerExecutor interface {
+	ExecuteCallback(callback *lua.LFunction, L *lua.LState, timerID string) error
+	ReleaseStateReference(L *lua.LState)
 }
 
 // Timer represents a one-time or recurring scheduled event
@@ -40,6 +49,7 @@ type Timer struct {
 	State       *lua.LState
 	Recurring   bool
 	Interval    time.Duration
+	running     bool // recurring callback in progress (guarded by timersMutex)
 }
 
 // Config holds scheduler configuration
@@ -62,14 +72,14 @@ func New(router *events.Router, cfg Config) *Scheduler {
 	now := time.Now()
 
 	s := &Scheduler{
-		router:     router,
-		stopChan:   make(chan struct{}),
-		location:   location,
-		latitude:   cfg.Latitude,
-		longitude:  cfg.Longitude,
-		lastMinute: -1,
-		lastHour:   -1,
-		lastDay:    now.Day(),
+		router:    router,
+		stopChan:  make(chan struct{}),
+		location:  location,
+		latitude:  cfg.Latitude,
+		longitude: cfg.Longitude,
+		// Do not fire events for the minute already in progress at startup.
+		lastMinute: minuteStart(now.In(location)),
+		lastDay:    now.In(location).Day(),
 		timers:     make(map[string]*Timer),
 	}
 
@@ -79,9 +89,29 @@ func New(router *events.Router, cfg Config) *Scheduler {
 	return s
 }
 
-// SetExecutor sets the executor reference for callback execution
+// SetExecutor sets the executor reference for callback execution.
+// Must be called before Start.
 func (s *Scheduler) SetExecutor(exec interface{}) {
 	s.executor = exec
+}
+
+func minuteStart(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, t.Location())
+}
+
+// hasLuaScripts reports whether dir contains at least one .lua file
+// (the router executes every .lua file in the directory).
+func hasLuaScripts(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".lua") {
+			return true
+		}
+	}
+	return false
 }
 
 // Start begins the scheduler
@@ -104,6 +134,9 @@ func (s *Scheduler) Stop() {
 	s.timers = make(map[string]*Timer)
 	s.timersMutex.Unlock()
 
+	// Wait for callbacks already running (each is bounded by the script timeout).
+	s.callbackWG.Wait()
+
 	logger.Info("Scheduler stopped")
 }
 
@@ -124,10 +157,10 @@ func (s *Scheduler) run() {
 			// Check timers every second (they need 1-second precision)
 			s.checkTimers(now)
 
-			// Check time events only at second 0 (minute precision)
-			if now.Second() == 0 {
-				s.checkTimeEvents(now)
-			}
+			// Time events are deduplicated per minute, so checking on every
+			// tick cannot double-fire and does not miss a minute when the
+			// tick at second 0 is delayed or dropped.
+			s.checkTimeEvents(now)
 		}
 	}
 }
@@ -146,8 +179,8 @@ func (s *Scheduler) checkTimeEvents(now time.Time) {
 		s.updateSunTimes(now)
 	}
 
-	if minute != s.lastMinute {
-		s.lastMinute = minute
+	if current := minuteStart(now); !current.Equal(s.lastMinute) {
+		s.lastMinute = current
 
 		logger.Debug("Minute changed: %02d:%02d, checking time events", hour, minute)
 
@@ -179,11 +212,10 @@ func (s *Scheduler) checkTimeEvents(now time.Time) {
 
 		// Check sunrise/sunset offsets
 		s.checkSunOffsetEvents(now, hour, minute, weekday)
-	}
 
-	if hour != s.lastHour && minute == 0 {
-		s.lastHour = hour
-		s.checkAndTrigger("every_hour", now, weekday)
+		if minute == 0 {
+			s.checkAndTrigger("every_hour", now, weekday)
+		}
 	}
 }
 
@@ -243,9 +275,8 @@ func (s *Scheduler) checkOffsetDirectory(basePath string, baseTime, now time.Tim
 				eventPath = fmt.Sprintf("sunset/%s", name)
 			}
 
-			// Check if handler script exists
-			scriptPath := filepath.Join(basePath, name, "handler.lua")
-			if _, err := os.Stat(scriptPath); err == nil {
+			// Check if handler scripts exist
+			if hasLuaScripts(filepath.Join(basePath, name)) {
 				s.triggerEvent(eventPath, now, weekday)
 				logger.Info("Triggered offset event: %s at %02d:%02d", eventPath, currentHour, currentMinute)
 			}
@@ -253,132 +284,120 @@ func (s *Scheduler) checkOffsetDirectory(basePath string, baseTime, now time.Tim
 	}
 }
 
-// checkTimers checks and triggers any due timers
+// checkTimers checks and triggers any due timers.
+//
+// Reference ownership: every timer in s.timers holds one reference on its
+// Lua state. A fired one-time timer is removed from the map and its
+// reference passes to the callback goroutine, which releases it when done.
+// A recurring timer keeps its reference until it is cancelled or replaced.
 func (s *Scheduler) checkTimers(now time.Time) {
 	s.timersMutex.Lock()
 	defer s.timersMutex.Unlock()
 
 	for id, timer := range s.timers {
-		if now.After(timer.TriggerTime) || now.Equal(timer.TriggerTime) {
-			logger.Debug("Triggering timer: %s", id)
-
-			// Execute the callback via executor
-			if timer.Callback != nil && s.executor != nil {
-				go s.executeTimerCallback(timer)
-			}
-
-			// Handle recurring timers
-			if timer.Recurring {
-				timer.TriggerTime = now.Add(timer.Interval)
-				logger.Debug("Timer %s rescheduled for %s", id, timer.TriggerTime.Format("15:04:05"))
-			} else {
-				// Remove one-time timer and release Lua state reference
-				s.releaseTimerState(timer)
-				delete(s.timers, id)
-				logger.Debug("Timer %s removed (one-time)", id)
-			}
+		if now.Before(timer.TriggerTime) {
+			continue
 		}
+
+		if timer.Recurring {
+			timer.TriggerTime = now.Add(timer.Interval)
+			if timer.running {
+				logger.Warn("Timer %s: previous callback still running, skipping this run", id)
+				continue
+			}
+			timer.running = true
+			logger.Debug("Timer %s rescheduled for %s", id, timer.TriggerTime.Format("15:04:05"))
+		} else {
+			delete(s.timers, id)
+			logger.Debug("Timer %s removed (one-time)", id)
+		}
+
+		logger.Debug("Triggering timer: %s", id)
+		s.callbackWG.Add(1)
+		go s.executeTimerCallback(timer)
 	}
 }
 
 // executeTimerCallback executes a timer callback in a goroutine
 func (s *Scheduler) executeTimerCallback(timer *Timer) {
-	post := func() {}
-	if !timer.Recurring {
-		post = func() {
-			if timer.State == nil {
-				return
-			}
+	defer s.callbackWG.Done()
 
-			timerCount := timer.State.GetGlobal("__timer_count__")
-			count := 1 // default if not set
-			if timerCount != lua.LNil {
-				if num, ok := timerCount.(lua.LNumber); ok {
-					count = int(num)
-				}
-			}
-			count--
-
-			if count > 0 {
-				timer.State.SetGlobal("__timer_count__", lua.LNumber(count))
-				logger.Debug("Lua state %p has %d remaining timer(s)", timer.State, count)
-				return
-			}
-
-			timer.State.SetGlobal("__timer_count__", lua.LNumber(0))
-			logger.Debug("Lua state %p last timer completed, releasing state", timer.State)
-			s.releaseTimerState(timer)
-		}
-	}
-
-	if executor, ok := s.executor.(interface {
-		ExecuteCallbackWithPost(callback *lua.LFunction, L *lua.LState, timerID string, post func()) error
-	}); ok {
-		if err := executor.ExecuteCallbackWithPost(timer.Callback, timer.State, timer.ID, post); err != nil {
-			logger.Error("Timer %s callback failed: %v", timer.ID, err)
-		}
-		return
-	}
-
-	// Backward compatibility fallback for executors without ExecuteCallbackWithPost.
-	if executor, ok := s.executor.(interface {
-		ExecuteCallback(callback *lua.LFunction, L *lua.LState, timerID string) error
-	}); ok {
+	if executor, ok := s.executor.(timerExecutor); ok && timer.Callback != nil {
 		if err := executor.ExecuteCallback(timer.Callback, timer.State, timer.ID); err != nil {
-			logger.Error("Timer %s callback failed: %v", timer.ID, err)
-			return
+			if errors.Is(err, executorpkg.ErrStateClosed) {
+				logger.Debug("Timer %s skipped: %v", timer.ID, err)
+			} else {
+				logger.Error("Timer %s callback failed: %v", timer.ID, err)
+			}
 		}
-		post()
+	} else {
+		logger.Error("Executor does not support ExecuteCallback")
+	}
+
+	if timer.Recurring {
+		s.timersMutex.Lock()
+		timer.running = false
+		s.timersMutex.Unlock()
 		return
 	}
 
-	logger.Error("Executor does not support ExecuteCallback")
+	// One-time timer: this goroutine owns its state reference.
+	s.releaseTimerState(timer)
 }
 
-// releaseTimerState releases the Lua state reference for a timer
+// releaseTimerState releases the Lua state reference held by a timer
 func (s *Scheduler) releaseTimerState(timer *Timer) {
-	if timer.State != nil && s.executor != nil {
-		if executor, ok := s.executor.(interface {
-			ReleaseStateReference(L *lua.LState)
-		}); ok {
-			executor.ReleaseStateReference(timer.State)
-		} else {
-			logger.Warn("Executor does not support ReleaseStateReference")
-		}
+	if timer.State == nil || s.executor == nil {
+		return
+	}
+	if executor, ok := s.executor.(timerExecutor); ok {
+		executor.ReleaseStateReference(timer.State)
+	} else {
+		logger.Warn("Executor does not support ReleaseStateReference")
 	}
 }
 
-// AddTimerCallback adds a new callback-based timer to the scheduler
+// addTimer stores a timer, releasing the reference of a timer it replaces.
+// Caller must hold timersMutex.
+func (s *Scheduler) addTimer(timer *Timer) {
+	if old, exists := s.timers[timer.ID]; exists {
+		logger.Debug("Timer %s replaced", timer.ID)
+		s.releaseTimerState(old)
+	}
+	s.timers[timer.ID] = timer
+}
+
+// AddTimerCallback adds a one-time timer. The caller must have acquired a
+// state reference for it; the scheduler releases it when the timer is done.
 func (s *Scheduler) AddTimerCallback(id string, triggerTime time.Time, callback *lua.LFunction, state *lua.LState) {
 	s.timersMutex.Lock()
 	defer s.timersMutex.Unlock()
 
-	s.timers[id] = &Timer{
+	s.addTimer(&Timer{
 		ID:          id,
 		TriggerTime: triggerTime,
 		Callback:    callback,
 		State:       state,
 		Recurring:   false,
-	}
+	})
 
 	logger.Info("Timer added: %s at %s", id, triggerTime.Format("2006-01-02 15:04:05"))
 }
 
-// AddRecurringTimerCallback adds a recurring callback-based timer
+// AddRecurringTimerCallback adds a recurring timer. The caller must have
+// acquired a state reference for it.
 func (s *Scheduler) AddRecurringTimerCallback(id string, interval time.Duration, callback *lua.LFunction, state *lua.LState) {
 	s.timersMutex.Lock()
 	defer s.timersMutex.Unlock()
 
-	triggerTime := time.Now().Add(interval)
-
-	s.timers[id] = &Timer{
+	s.addTimer(&Timer{
 		ID:          id,
-		TriggerTime: triggerTime,
+		TriggerTime: time.Now().Add(interval),
 		Callback:    callback,
 		State:       state,
 		Recurring:   true,
 		Interval:    interval,
-	}
+	})
 
 	logger.Info("Recurring timer added: %s every %s", id, interval.String())
 }
@@ -388,36 +407,17 @@ func (s *Scheduler) RemoveTimer(id string) bool {
 	s.timersMutex.Lock()
 	defer s.timersMutex.Unlock()
 
-	if timer, exists := s.timers[id]; exists {
-		delete(s.timers, id)
-
-		// Decrement timer count in Lua state
-		if timer.State != nil {
-			timerCount := timer.State.GetGlobal("__timer_count__")
-			count := 1 // default if not set
-			if timerCount != lua.LNil {
-				if num, ok := timerCount.(lua.LNumber); ok {
-					count = int(num)
-				}
-			}
-			count--
-
-			if count > 0 {
-				// Still have active timers, just update count
-				timer.State.SetGlobal("__timer_count__", lua.LNumber(count))
-				logger.Debug("Timer %s cancelled, Lua state %p has %d remaining timer(s)", id, timer.State, count)
-			} else {
-				// Last timer removed/cancelled, release the state
-				timer.State.SetGlobal("__timer_count__", lua.LNumber(0))
-				logger.Debug("Timer %s cancelled (last one), releasing Lua state %p", id, timer.State)
-				s.releaseTimerState(timer)
-			}
-		}
-
-		logger.Info("Timer removed: %s", id)
-		return true
+	timer, exists := s.timers[id]
+	if !exists {
+		return false
 	}
-	return false
+	delete(s.timers, id)
+	// Safe even when called from this timer's own callback: the executor
+	// closes the state only after the callback has finished.
+	s.releaseTimerState(timer)
+
+	logger.Info("Timer removed: %s", id)
+	return true
 }
 
 // ListTimers returns all active timer IDs
@@ -482,9 +482,8 @@ func (s *Scheduler) triggerEvent(eventType string, now time.Time, weekday int) {
 // checkAndTrigger checks if script exists and triggers event if it does
 func (s *Scheduler) checkAndTrigger(eventType string, now time.Time, weekday int) bool {
 	timeBasePath := filepath.Join(s.router.GetBasePath(), "events", "time")
-	scriptPath := filepath.Join(timeBasePath, eventType, "handler.lua")
 
-	if _, err := os.Stat(scriptPath); err == nil {
+	if hasLuaScripts(filepath.Join(timeBasePath, eventType)) {
 		logger.Debug("Time event triggered: %s", eventType)
 		s.triggerEvent(eventType, now, weekday)
 		return true

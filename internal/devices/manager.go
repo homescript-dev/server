@@ -72,6 +72,7 @@ func (m *Manager) Get(id string) (map[string]interface{}, error) {
 func (m *Manager) Set(id string, attrs map[string]interface{}) error {
 	m.mu.RLock()
 	dev, ok := m.devices[id]
+	client := m.client
 	m.mu.RUnlock()
 
 	if !ok {
@@ -79,7 +80,7 @@ func (m *Manager) Set(id string, attrs map[string]interface{}) error {
 	}
 
 	// Check MQTT connection status
-	if !m.client.IsConnected() {
+	if !client.IsConnected() {
 		logger.Warn("MQTT client not connected when trying to set device %s", id)
 		return fmt.Errorf("MQTT client not connected")
 	}
@@ -117,7 +118,7 @@ func (m *Manager) Set(id string, attrs map[string]interface{}) error {
 
 			logger.Debug("Publishing to Frigate topic %s: %s", topic, string(payload))
 
-			token := m.client.Publish(topic, 0, false, payload)
+			token := client.Publish(topic, 0, false, payload)
 			if !token.WaitTimeout(5 * time.Second) {
 				return fmt.Errorf("publish timeout for %s after 5 seconds", attr)
 			}
@@ -138,7 +139,7 @@ func (m *Manager) Set(id string, attrs map[string]interface{}) error {
 
 	logger.Debug("Publishing to %s: %s", dev.MQTT.CommandTopic, string(payload))
 
-	token := m.client.Publish(dev.MQTT.CommandTopic, 0, false, payload)
+	token := client.Publish(dev.MQTT.CommandTopic, 0, false, payload)
 
 	// Wait with timeout
 	if !token.WaitTimeout(5 * time.Second) {

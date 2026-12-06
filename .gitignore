@@ -59,3 +59,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Generated server binary
+homescript/server
