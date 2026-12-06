@@ -252,12 +252,13 @@ func (e *Executor) sceneApply(L *lua.LState) int {
 		L.Push(lua.LString("scenes not available"))
 		return 2
 	}
-	event, _ := L.GetGlobal("event").(*lua.LTable)
-	var eventID uint64
-	if event != nil {
-		if n, ok := event.RawGetString("id").(lua.LNumber); ok {
-			eventID = uint64(n)
+	eventID, _ := luaOrigin(L)
+	if e.home != nil {
+		script := ""
+		if v, ok := L.GetGlobal("SCRIPT_PATH").(lua.LString); ok {
+			script = e.relScript(string(v))
 		}
+		return pushResult(L, e.home.ApplySceneFrom(eventID, script, name))
 	}
 	set := func(id string, attrs map[string]interface{}) error {
 		if e.recorder != nil {

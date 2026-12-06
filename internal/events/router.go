@@ -3,6 +3,8 @@ package events
 import (
 	"fmt"
 	"homescript-server/internal/executor"
+	"homescript-server/internal/history"
+	"homescript-server/internal/links"
 	"homescript-server/internal/logger"
 	"homescript-server/internal/types"
 	"os"
@@ -15,6 +17,67 @@ type Router struct {
 	basePath string
 	pool     *executor.Pool
 	journal  *Journal
+
+	// ModeEventsDir returns the active mode's events directory ("" if none).
+	ModeEventsDir func() string
+	// OnLink runs a link action found in an event directory: link is the
+	// link path and target its resolved target (a scene, mode or script).
+	OnLink func(event *types.Event, link, target string)
+}
+
+// LinkHit is a link action matched for an event.
+type LinkHit struct {
+	Link   string
+	Target string
+}
+
+// findScripts returns the scripts for an event (links are not included).
+func (r *Router) findScripts(event *types.Event) []string {
+	scripts, _ := r.collect(event)
+	return scripts
+}
+
+// collect scans the event directories: *.lua files are scripts, links
+// (symlinks or link files) are actions. Hidden and *.off entries are
+// skipped. For device events with an attribute, a link fires when its name
+// equals the new value (e.g. a remote's action "single"), or for any change
+// when it is named "any".
+func (r *Router) collect(event *types.Event) (scripts []string, hits []LinkHit) {
+	for _, dir := range r.eventDirs(event) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if links.Skipped(name) {
+				continue
+			}
+			path := filepath.Join(dir, name)
+			if strings.HasSuffix(name, ".lua") {
+				if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+					scripts = append(scripts, path)
+				}
+				continue
+			}
+			target, ok := links.Resolve(r.basePath, path)
+			if !ok || !linkMatches(name, event) {
+				continue
+			}
+			hits = append(hits, LinkHit{Link: path, Target: target})
+		}
+	}
+	return scripts, hits
+}
+
+func linkMatches(name string, event *types.Event) bool {
+	if event.Source != "device" || event.Attribute == "" {
+		return true
+	}
+	if strings.EqualFold(name, "any") {
+		return event.Changed
+	}
+	return history.LooseEqual(event.Data[event.Attribute], name)
 }
 
 // New creates a new event router
@@ -65,12 +128,24 @@ func (r *Router) GetBasePath() string {
 
 // RouteEvent finds and executes scripts for the given event
 func (r *Router) RouteEvent(event *types.Event) {
-	scripts := r.findScripts(event)
-	names := make([]string, len(scripts))
-	for i, s := range scripts {
-		names[i] = r.rel(s)
+	scripts, hits := r.collect(event)
+	names := make([]string, 0, len(scripts)+len(hits))
+	for _, s := range scripts {
+		names = append(names, r.rel(s))
+	}
+	for _, h := range hits {
+		names = append(names, r.rel(h.Link)+" → "+r.rel(h.Target))
 	}
 	r.journal.Add(event, names)
+
+	if r.OnLink != nil && len(hits) > 0 {
+		// Off the MQTT handler goroutine: actions publish and may block.
+		go func() {
+			for _, h := range hits {
+				r.OnLink(event, r.rel(h.Link), h.Target)
+			}
+		}()
+	}
 
 	if len(scripts) == 0 {
 		// More detailed debug info for device events
@@ -84,6 +159,9 @@ func (r *Router) RouteEvent(event *types.Event) {
 	}
 
 	logger.Debug("Found %d script(s) for event: %s/%s", len(scripts), event.Source, event.Type)
+	if r.pool == nil {
+		return
+	}
 
 	for _, scriptPath := range scripts {
 		if err := r.pool.Submit(executor.Task{
@@ -95,30 +173,46 @@ func (r *Router) RouteEvent(event *types.Event) {
 	}
 }
 
-func (r *Router) findScripts(event *types.Event) []string {
+// eventDirs returns the directories handling event: under events/ and
+// under the active mode's events/.
+func (r *Router) eventDirs(event *types.Event) []string {
+	dirs := r.findScriptsIn(filepath.Join(r.basePath, "events"), event)
+	if r.ModeEventsDir != nil {
+		if md := r.ModeEventsDir(); md != "" {
+			dirs = append(dirs, r.findScriptsIn(md, event)...)
+		}
+	}
+	return dirs
+}
+
+func (r *Router) findScriptsIn(root string, event *types.Event) []string {
 	var scripts []string
 
 	switch event.Source {
 	case "mqtt":
-		scripts = append(scripts, r.findMQTTScripts(event)...)
+		scripts = append(scripts, r.findMQTTScripts(root, event)...)
 	case "device":
-		scripts = append(scripts, r.findDeviceScripts(event)...)
+		scripts = append(scripts, r.findDeviceScripts(root, event)...)
 	case "time":
-		scripts = append(scripts, r.findTimeScripts(event)...)
+		scripts = append(scripts, r.findTimeScripts(root, event)...)
 	case "state":
-		scripts = append(scripts, r.findStateScripts(event)...)
+		scripts = append(scripts, r.findStateScripts(root, event)...)
+	case "mode":
+		if dir, ok := safeDir(filepath.Join(root, "mode"), event.Attribute); ok && event.Attribute != "" {
+			scripts = append(scripts, r.findLuaFiles(dir)...)
+		}
 	}
 
 	return scripts
 }
 
-func (r *Router) findMQTTScripts(event *types.Event) []string {
+func (r *Router) findMQTTScripts(root string, event *types.Event) []string {
 	var scripts []string
 
 	// Convert MQTT topic to file path
 	// e.g., zigbee2mqtt/bedroom_light -> events/mqtt/zigbee2mqtt/bedroom_light
 	topicPath := strings.ReplaceAll(event.Topic, "/", string(os.PathSeparator))
-	basePath, ok := safeDir(filepath.Join(r.basePath, "events", "mqtt"), topicPath)
+	basePath, ok := safeDir(filepath.Join(root, "mqtt"), topicPath)
 	if !ok {
 		return scripts
 	}
@@ -129,14 +223,14 @@ func (r *Router) findMQTTScripts(event *types.Event) []string {
 	return scripts
 }
 
-func (r *Router) findDeviceScripts(event *types.Event) []string {
+func (r *Router) findDeviceScripts(root string, event *types.Event) []string {
 	var scripts []string
 
 	if event.Device == "" {
 		return scripts
 	}
 
-	devicePath, ok := safeDir(filepath.Join(r.basePath, "events", "device"), event.Device)
+	devicePath, ok := safeDir(filepath.Join(root, "device"), event.Device)
 	if !ok {
 		return scripts
 	}
@@ -160,10 +254,10 @@ func (r *Router) findDeviceScripts(event *types.Event) []string {
 	return scripts
 }
 
-func (r *Router) findTimeScripts(event *types.Event) []string {
+func (r *Router) findTimeScripts(root string, event *types.Event) []string {
 	var scripts []string
 
-	timePath, ok := safeDir(filepath.Join(r.basePath, "events", "time"), event.Type)
+	timePath, ok := safeDir(filepath.Join(root, "time"), event.Type)
 	if !ok {
 		return scripts
 	}
@@ -172,14 +266,14 @@ func (r *Router) findTimeScripts(event *types.Event) []string {
 	return scripts
 }
 
-func (r *Router) findStateScripts(event *types.Event) []string {
+func (r *Router) findStateScripts(root string, event *types.Event) []string {
 	var scripts []string
 
 	if event.Attribute == "" {
 		return scripts
 	}
 
-	statePath, ok := safeDir(filepath.Join(r.basePath, "events", "state"), event.Attribute)
+	statePath, ok := safeDir(filepath.Join(root, "state"), event.Attribute)
 	if !ok {
 		return scripts
 	}
@@ -201,23 +295,8 @@ func safeDir(base string, elems ...string) (string, bool) {
 }
 
 func (r *Router) findLuaFiles(dir string) []string {
-	var scripts []string
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return scripts
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return nil
 	}
-
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-
-		if strings.HasSuffix(entry.Name(), ".lua") {
-			fullPath := filepath.Join(dir, entry.Name())
-			scripts = append(scripts, fullPath)
-		}
-	}
-
-	return scripts
+	return []string{dir}
 }

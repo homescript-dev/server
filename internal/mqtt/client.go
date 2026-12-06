@@ -289,11 +289,21 @@ func (c *Client) makeDeviceHandler(dev *types.Device) mqtt.MessageHandler {
 				Changed:   changed,
 			}
 			// Was this change caused by a command we sent?
+			var cmd *events.Command
 			if changed && c.router != nil {
-				if cmd := c.router.Journal().Attribute(dev.ID, attr, value, event.Timestamp); cmd != nil {
+				if cmd = c.router.Journal().Attribute(dev.ID, attr, value, event.Timestamp); cmd != nil {
 					event.CauseID = cmd.EventID
 					event.CauseCommand = cmd.Seq
 					event.CauseScript = cmd.Script
+				}
+			}
+			// A person changed it (by hand or via a human command): give
+			// them priority over automations for a while.
+			if changed && hadPrev && devices.ControlAttributes[attr] && (cmd == nil || cmd.Human) &&
+				c.deviceManager != nil && c.deviceManager.Controllable(dev.ID) {
+				event.Manual = true
+				if until := c.deviceManager.MarkManual(dev.ID, event.Timestamp); !until.IsZero() {
+					logger.Info("%s.%s changed by hand: automations pause until %s", dev.ID, attr, until.Format("15:04"))
 				}
 			}
 

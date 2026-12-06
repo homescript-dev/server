@@ -46,7 +46,7 @@ const (
 	tabScenes
 )
 
-var tabNames = []string{"Devices", "Timers", "Events", "Logs", "Scenes"}
+var tabNames = []string{"Devices", "Timers", "Events", "Logs", "Control"}
 
 var (
 	styleTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("12"))
@@ -68,6 +68,8 @@ type dataMsg struct {
 	events  []events.JournalEntry
 	logs    []logger.Entry
 	detail  *api.DeviceDetail
+	rooms   []api.Room
+	modes   api.Modes
 	err     error
 }
 
@@ -123,6 +125,8 @@ type console struct {
 	events    []events.JournalEntry
 	logs      []logger.Entry
 	devDetail *api.DeviceDetail
+	rooms     []api.Room
+	modes     api.Modes
 	detailID  string
 	eventSeq  uint64
 	logSeq    uint64
@@ -197,6 +201,12 @@ func (m *console) fetch() tea.Cmd {
 		if d.logs, d.err = c.Logs(logSeq); d.err != nil {
 			return d
 		}
+		if d.rooms, d.err = c.Rooms(); d.err != nil {
+			return d
+		}
+		if d.modes, d.err = c.Modes(); d.err != nil {
+			return d
+		}
 		if detailID != "" {
 			if det, err := c.Device(detailID); err == nil {
 				d.detail = &det
@@ -223,6 +233,7 @@ func (m *console) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err = msg.err
 		if msg.err == nil {
 			m.status, m.devices, m.timers, m.scenes = msg.status, msg.devices, msg.timers, msg.scenes
+			m.rooms, m.modes = msg.rooms, msg.modes
 			if msg.detail != nil {
 				m.devDetail = msg.detail
 			}
@@ -411,7 +422,14 @@ func (m *console) key(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.fetch()
 		case tabScenes:
-			return m, m.action("Scene "+key+" applied", func() error { return m.client.ApplyScene(key) })
+			kind, name, _ := strings.Cut(key, ":")
+			switch kind {
+			case "mode":
+				return m, m.action("Mode "+name, func() error { return m.client.SetMode(name) })
+			case "scene":
+				return m, m.action("Scene "+name+" applied", func() error { return m.client.ApplyScene(name) })
+			}
+			return m, nil
 		case tabEvents:
 			var id uint64
 			fmt.Sscan(key, &id)
@@ -427,6 +445,20 @@ func (m *console) key(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, m.action("Toggled "+key, func() error {
 				return m.client.SetDevice(key, map[string]interface{}{"state": "TOGGLE"})
 			})
+		}
+		return m, nil
+	case "o", "f":
+		if key := m.selectedKey(); m.tab == tabScenes && strings.HasPrefix(key, "room:") {
+			name := strings.TrimPrefix(key, "room:")
+			state := map[string]string{"o": "ON", "f": "OFF"}[k.String()]
+			return m, m.action("Room "+name+" "+state, func() error {
+				return m.client.RoomSet(name, map[string]interface{}{"state": state})
+			})
+		}
+		return m, nil
+	case "u":
+		if key := m.selectedKey(); m.tab == tabDevices && key != "" {
+			return m, m.action("Automations resumed for "+key, func() error { return m.client.Release(key) })
 		}
 		return m, nil
 	case "d", "delete":
@@ -547,7 +579,11 @@ func (m *console) refreshTable() {
 		cols = m.columns([]string{"ID", "TYPE", "STATE"}, []int{28, 10})
 		for _, d := range m.devices {
 			if m.match(d.ID, d.Name, d.Type) {
-				rows = append(rows, table.Row{d.ID, d.Type, summary(d.State)})
+				st := summary(d.State)
+				if d.ManualUntil != nil {
+					st = "✋ until " + d.ManualUntil.Format("15:04") + "  " + st
+				}
+				rows = append(rows, table.Row{d.ID, d.Type, st})
 				keys = append(keys, d.ID)
 			}
 		}
@@ -595,11 +631,27 @@ func (m *console) refreshTable() {
 			keys = append(keys, fmt.Sprint(e.Seq))
 		}
 	case tabScenes:
-		cols = m.columns([]string{"NAME", "DEVICES", "DESCRIPTION"}, []int{24, 7})
+		cols = m.columns([]string{"KIND", "NAME", "DEVICES", "DETAILS"}, []int{6, 24, 7})
+		for _, name := range m.modes.Modes {
+			if m.match("mode", name) {
+				details := ""
+				if name == m.modes.Current {
+					details = "● active"
+				}
+				rows = append(rows, table.Row{"mode", name, "", details})
+				keys = append(keys, "mode:"+name)
+			}
+		}
 		for _, s := range m.scenes {
-			if m.match(s.Name, s.Description) {
-				rows = append(rows, table.Row{s.Name, fmt.Sprint(len(s.Devices)), s.Description})
-				keys = append(keys, s.Name)
+			if m.match("scene", s.Name, s.Description) {
+				rows = append(rows, table.Row{"scene", s.Name, fmt.Sprint(len(s.Devices)), s.Description})
+				keys = append(keys, "scene:"+s.Name)
+			}
+		}
+		for _, r := range m.rooms {
+			if m.match("room", r.Name) {
+				rows = append(rows, table.Row{"room", r.Name, fmt.Sprint(len(r.Devices)), strings.Join(r.Devices, ", ")})
+				keys = append(keys, "room:"+r.Name)
 			}
 		}
 	}
@@ -652,6 +704,9 @@ func (m *console) refreshDetail() {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	if sel := m.findDevice(d.ID); sel != nil && sel.ManualUntil != nil {
+		b.WriteString(styleWarn.Render("✋ changed by hand: automations leave it alone until "+sel.ManualUntil.Format("15:04")+" (u to resume)") + "\n\n")
+	}
 	b.WriteString(styleDim.Render("State") + "\n")
 	for _, k := range keys {
 		fmt.Fprintf(&b, "  %-24s %s\n", k, fmtVal(d.State[k]))
@@ -746,13 +801,13 @@ func (m *console) help() string {
 		if m.detail {
 			return "esc back · ↑/↓ scroll · " + common
 		}
-		return "enter details · w why · t toggle · " + common
+		return "enter details · w why · t toggle · u resume automations · " + common
 	case tabEvents:
 		return "enter why · " + common
 	case tabTimers:
 		return "d cancel timer · " + common
 	case tabScenes:
-		return "enter apply scene · " + common
+		return "enter switch mode / apply scene · o/f room on/off · " + common
 	}
 	return common
 }
@@ -776,7 +831,7 @@ func (m *console) render() string {
 	}
 	b.WriteString(styleTitle.Render("homescript "+m.status.Version) + "  " + mqtt +
 		styleDim.Render(fmt.Sprintf("  up %s · devices %d · timers %d · scenes %d",
-			m.status.Uptime, m.status.Devices, m.status.Timers, m.status.Scenes)) + "\n")
+			m.status.Uptime, m.status.Devices, m.status.Timers, m.status.Scenes)) + modeBadge(m.status.Mode) + "\n")
 
 	tabs := make([]string, len(tabNames))
 	for i, n := range tabNames {
@@ -855,7 +910,11 @@ func describeCommand(c events.Command) string {
 	if c.Timer != "" {
 		s += " (timer " + c.Timer + ")"
 	}
-	return s + " at " + c.Time.Format("15:04:05")
+	s += " at " + c.Time.Format("15:04:05")
+	if c.Skipped != "" {
+		s += "  [SKIPPED: " + c.Skipped + "]"
+	}
+	return s
 }
 
 func renderTrace(tr events.Trace, explanation string) string {
@@ -883,6 +942,8 @@ func renderTrace(tr events.Trace, explanation string) string {
 			if step.Command.EventID == 0 {
 				b.WriteString(indent + styleDim.Render("(sent manually)") + "\n")
 			}
+		case i == len(tr.Chain)-1 && step.Event.Manual:
+			b.WriteString(indent + styleWarn.Render("← changed by hand: automations pause for this device") + "\n")
 		case i == len(tr.Chain)-1 && step.Event.Source == "device":
 			b.WriteString(indent + styleDim.Render("← the device reported it itself (physical switch, sensor, another app)") + "\n")
 		case i == len(tr.Chain)-1:
@@ -929,4 +990,20 @@ func renderProposal(p ai.Proposal, width int) string {
 		}
 	}
 	return b.String()
+}
+
+func modeBadge(mode string) string {
+	if mode == "" {
+		return ""
+	}
+	return "  " + styleTabOn.Render("mode "+mode)
+}
+
+func (m *console) findDevice(id string) *api.Device {
+	for i := range m.devices {
+		if m.devices[i].ID == id {
+			return &m.devices[i]
+		}
+	}
+	return nil
 }

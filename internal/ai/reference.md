@@ -18,6 +18,20 @@ or changed files immediately; no restart.
 - `events/device/<device_id>/actions/<action>.lua` — callable action, run with
   `device.call(id, action, params)`; params are in `event.data`.
 - `scenes/<name>.yaml` — a scene (see below).
+- `modes/<mode>/events/...` — same layout as `events/`, active only while that mode is on.
+- `modes/<mode>/enter/` — links to scenes or scripts run when the mode is entered.
+- `events/mode/<mode>/<name>.lua` — runs when the mode is entered (event.data.previous).
+- `rooms/<room>/<device_id>` — empty file per device: a room (device group).
+
+## Actions without code: links
+A link in an event directory is an action: a symlink, or a small file with
+one line holding a relative path. It points to a scene (applies it), a mode
+directory (switches to it) or a script (runs it). For device events the link
+name must equal the new value, e.g. `events/device/remote/action/single`
+containing `../../../../scenes/evening.yaml` applies the scene when the
+remote sends action "single"; a link named `any` fires on any change.
+Prefer a link over a script when the automation is just "event -> scene/mode".
+To create a link, write a file with the relative path (no extension).
 
 Use descriptive file names (e.g. `auto_off.lua`), never overwrite existing
 scripts unless asked.
@@ -35,14 +49,24 @@ scripts unless asked.
 
 ## Devices
 - `device.get(id)` -> table of current attributes (e.g. `{state="ON", brightness=200}`)
-- `device.set(id, {attr = value, ...})` — send a command. Switch/light state values are
-  usually "ON", "OFF", "TOGGLE" (Zigbee2MQTT). Only use attributes the device has.
+- `device.set(id, {attr = value, ...}, [{force = true}])` -> true | false, err — send a command.
+  Switch/light state values are usually "ON", "OFF", "TOGGLE" (Zigbee2MQTT). Only use
+  attributes the device has. MANUAL PRIORITY: after a person changes a device by hand,
+  commands from scripts are skipped for a while (default 30 min) and device.set returns
+  false. Use force only for safety-critical actions (leaks, alarms).
+- `device.manual(id)` -> true, until_unix | false; `device.release(id)` ends the manual priority
 - `device.call(id, action, params)` — run an action script
 - `device.history(id, attr, seconds)` -> `{ {t=unix, v=number}, ... }` (numeric attributes, last 24h max)
 - `device.stats(id, attr, seconds)` -> `{count, first, last, min, max, avg, delta, rate_per_min, trend}` or nil
 - `device.trend(id, attr, seconds, [min_change])` -> "rising" | "falling" | "stable", rate_per_min (nil if no data)
 - `device.wait(id, {attr = value | {gt=, gte=, lt=, lte=, eq=, ne=}}, timeout_seconds, on_match, [on_timeout])`
   — non-blocking; on_match runs when the state matches (immediately if it already does)
+
+## Rooms and modes
+- `room.list()`, `room.devices(name)` -> ids
+- `room.on(name)`, `room.off(name)`, `room.set(name, attrs, [{force=true}])` -> sent, skipped
+- `mode.get()` -> current mode or nil, `mode.list()`, `mode.set(name)` -> true | false, err
+- `event.manual` is true for device changes made by a person
 
 ## Persistent state (survives restarts)
 - `state.get(key)`, `state.set(key, value)`, `state.delete(key)` — value: number, string, boolean, table

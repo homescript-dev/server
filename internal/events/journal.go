@@ -27,6 +27,7 @@ type JournalEntry struct {
 	CauseID      uint64      `json:"cause_id,omitempty"`
 	CauseCommand uint64      `json:"cause_command,omitempty"`
 	CauseScript  string      `json:"cause_script,omitempty"`
+	Manual       bool        `json:"manual,omitempty"`
 }
 
 // Command is a device command sent by a script, a scene or the console.
@@ -38,6 +39,8 @@ type Command struct {
 	Timer   string                 `json:"timer,omitempty"` // timer/waiter callback that sent it
 	Device  string                 `json:"device"`
 	Attrs   map[string]interface{} `json:"attrs"`
+	Human   bool                   `json:"human,omitempty"`   // sent on behalf of a person (console, button link)
+	Skipped string                 `json:"skipped,omitempty"` // not sent: reason (e.g. manual override)
 }
 
 // TraceStep is one link of a causal chain: an event and the command that
@@ -90,6 +93,7 @@ func (j *Journal) Add(e *types.Event, scripts []string) uint64 {
 		CauseID:      e.CauseID,
 		CauseCommand: e.CauseCommand,
 		CauseScript:  e.CauseScript,
+		Manual:       e.Manual,
 	}
 	if e.Attribute != "" {
 		if v, ok := e.Data[e.Attribute]; ok {
@@ -144,7 +148,7 @@ func (j *Journal) Attribute(device, attr string, value interface{}, now time.Tim
 		if now.Sub(c.Time) > AttributionWindow {
 			break
 		}
-		if c.Device != device {
+		if c.Device != device || c.Skipped != "" {
 			continue
 		}
 		want, ok := c.Attrs[attr]

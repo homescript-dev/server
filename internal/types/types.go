@@ -12,6 +12,9 @@ type Device struct {
 	Attributes []string   `yaml:"attributes"`
 	Actions    []string   `yaml:"actions"`
 	MQTT       MQTTConfig `yaml:"mqtt"`
+	// ManualOverride: how long scripts leave the device alone after it was
+	// changed by hand ("30m", "2h"; "off" disables). Empty = server default.
+	ManualOverride string `yaml:"manual_override,omitempty"`
 }
 
 // MQTTConfig holds MQTT-specific configuration
@@ -49,6 +52,10 @@ type Event struct {
 	CauseID      uint64
 	CauseCommand uint64
 	CauseScript  string
+
+	// Manual is true for a device change made by a person (physical
+	// switch, remote, console) rather than by an automation.
+	Manual bool
 }
 
 // Zigbee2MQTTDevice represents a device from Zigbee2MQTT

@@ -6,6 +6,7 @@ import (
 	"homescript-server/internal/history"
 	"homescript-server/internal/logger"
 	"homescript-server/internal/types"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,81 @@ type Manager struct {
 
 	listenersMu sync.RWMutex
 	listeners   []func(id string, state map[string]interface{})
+
+	manualMu      sync.Mutex
+	manualUntil   map[string]time.Time
+	manualDefault time.Duration
+}
+
+// ControlAttributes are attributes a person changes by hand; a manual
+// change of one of them starts the manual override.
+var ControlAttributes = map[string]bool{
+	"state": true, "brightness": true, "color_temp": true, "color": true,
+	"position": true, "tilt": true, "temperature": true, "hvac_mode": true,
+	"fan_mode": true, "preset_mode": true, "percentage": true,
+}
+
+// SetManualDefault sets the default manual override duration (0 disables).
+func (m *Manager) SetManualDefault(d time.Duration) {
+	m.manualMu.Lock()
+	defer m.manualMu.Unlock()
+	m.manualDefault = d
+}
+
+// manualDuration returns the override duration for a device.
+func (m *Manager) manualDuration(id string) time.Duration {
+	m.mu.RLock()
+	dev := m.devices[id]
+	m.mu.RUnlock()
+	m.manualMu.Lock()
+	d := m.manualDefault
+	m.manualMu.Unlock()
+	if dev != nil && dev.ManualOverride != "" {
+		switch strings.ToLower(strings.TrimSpace(dev.ManualOverride)) {
+		case "off", "0", "false", "no":
+			return 0
+		}
+		if v, err := time.ParseDuration(dev.ManualOverride); err == nil {
+			return v
+		}
+	}
+	return d
+}
+
+// MarkManual records a manual change at t and returns until when scripts
+// leave the device alone (zero if override is disabled for it).
+func (m *Manager) MarkManual(id string, t time.Time) time.Time {
+	d := m.manualDuration(id)
+	if d <= 0 {
+		return time.Time{}
+	}
+	until := t.Add(d)
+	m.manualMu.Lock()
+	defer m.manualMu.Unlock()
+	m.manualUntil[id] = until
+	return until
+}
+
+// ManualUntil reports whether a manual override is active for the device.
+func (m *Manager) ManualUntil(id string) (time.Time, bool) {
+	m.manualMu.Lock()
+	defer m.manualMu.Unlock()
+	until, ok := m.manualUntil[id]
+	if !ok {
+		return time.Time{}, false
+	}
+	if time.Now().After(until) {
+		delete(m.manualUntil, id)
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+// ReleaseManual ends a manual override.
+func (m *Manager) ReleaseManual(id string) {
+	m.manualMu.Lock()
+	defer m.manualMu.Unlock()
+	delete(m.manualUntil, id)
 }
 
 // New creates a new device manager
@@ -33,6 +109,9 @@ func New(client mqtt.Client, devices []*types.Device) *Manager {
 		states:    make(map[string]map[string]interface{}),
 		haManager: NewHADeviceManager(client),
 		history:   history.New(24*time.Hour, 5000),
+
+		manualUntil:   make(map[string]time.Time),
+		manualDefault: 30 * time.Minute,
 	}
 
 	for _, dev := range devices {
@@ -259,4 +338,15 @@ func (m *Manager) ListDevices() []*types.Device {
 		devices = append(devices, dev)
 	}
 	return devices
+}
+
+// Controllable reports whether the server can send commands to the device.
+func (m *Manager) Controllable(id string) bool {
+	m.mu.RLock()
+	dev := m.devices[id]
+	m.mu.RUnlock()
+	if dev == nil {
+		return false
+	}
+	return dev.MQTT.CommandTopic != "" || m.haManager.IsHADevice(id)
 }
