@@ -61,6 +61,45 @@ type Executor struct {
 	throttle   map[string]time.Time // key -> time until which calls are throttled
 
 	hysteresisMu sync.Mutex // serializes read-modify-write of hysteresis state
+
+	recorder CommandRecorder
+}
+
+// CommandRecorder records device commands for tracing (events.Journal).
+type CommandRecorder interface {
+	RecordCommand(eventID uint64, script, timer, device string, attrs map[string]interface{})
+}
+
+// SetRecorder enables command tracing. Must be called before any script runs.
+func (e *Executor) SetRecorder(r CommandRecorder) {
+	e.recorder = r
+}
+
+// traceTimerGlobal holds the id of the timer whose callback is running.
+const traceTimerGlobal = "__TRACE_TIMER"
+
+// relScript returns a script path relative to the config directory.
+func (e *Executor) relScript(path string) string {
+	if rel, err := filepath.Rel(e.configPath, path); err == nil {
+		return rel
+	}
+	return path
+}
+
+// tracedSet sends a device command on behalf of a script and records it.
+func (e *Executor) tracedSet(L *lua.LState, event *types.Event, script, id string, attrs map[string]interface{}) error {
+	if e.recorder != nil {
+		timer := ""
+		if v, ok := L.GetGlobal(traceTimerGlobal).(lua.LString); ok {
+			timer = string(v)
+		}
+		var eventID uint64
+		if event != nil {
+			eventID = event.ID
+		}
+		e.recorder.RecordCommand(eventID, script, timer, id, attrs)
+	}
+	return e.deviceManager.Set(id, attrs)
 }
 
 // SetScenes enables the scene API. Must be called before any script runs.
@@ -286,6 +325,9 @@ func (e *Executor) ExecuteCallbackWithPost(callback *lua.LFunction, L *lua.LStat
 	L.SetContext(ctx)
 	defer L.RemoveContext()
 
+	L.SetGlobal(traceTimerGlobal, lua.LString(timerID))
+	defer L.SetGlobal(traceTimerGlobal, lua.LNil)
+
 	err := L.CallByParam(lua.P{
 		Fn:      callback,
 		NRet:    0,
@@ -322,6 +364,12 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string
 		eventTable.RawSetString("previous", e.toLuaValue(L, event.Previous))
 		eventTable.RawSetString("changed", lua.LBool(event.Changed))
 	}
+	if event.ID != 0 {
+		eventTable.RawSetString("id", lua.LNumber(event.ID))
+	}
+	if event.CauseScript != "" {
+		eventTable.RawSetString("caused_by", lua.LString(event.CauseScript))
+	}
 
 	// Event data - convert all values properly
 	dataTable := L.NewTable()
@@ -342,7 +390,10 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string
 	// Device API
 	deviceTable := L.NewTable()
 	L.SetField(deviceTable, "get", L.NewFunction(e.deviceGet))
-	L.SetField(deviceTable, "set", L.NewFunction(e.deviceSet))
+	script := e.relScript(chain[len(chain)-1])
+	L.SetField(deviceTable, "set", L.NewFunction(func(L *lua.LState) int {
+		return e.deviceSet(L, event, script)
+	}))
 	L.SetField(deviceTable, "call", L.NewFunction(func(L *lua.LState) int {
 		return e.deviceCall(L, chain)
 	}))
@@ -489,7 +540,7 @@ func (e *Executor) deviceGet(L *lua.LState) int {
 	return 1
 }
 
-func (e *Executor) deviceSet(L *lua.LState) int {
+func (e *Executor) deviceSet(L *lua.LState, event *types.Event, script string) int {
 	id := L.CheckString(1)
 	attrsTable := L.CheckTable(2)
 
@@ -500,7 +551,7 @@ func (e *Executor) deviceSet(L *lua.LState) int {
 		}
 	})
 
-	if err := e.deviceManager.Set(id, attrs); err != nil {
+	if err := e.tracedSet(L, event, script, id, attrs); err != nil {
 		logger.Error("Failed to set device %s: %v", id, err)
 	}
 	return 0
@@ -552,7 +603,8 @@ func (e *Executor) deviceCall(L *lua.LState, chain []string) int {
 		return 1
 	}
 
-	// Create action event
+	// Create action event. It shares the caller's event ID so commands
+	// sent by the action script are traced to the original event.
 	event := &types.Event{
 		Source:    "action",
 		Type:      "call",
@@ -560,6 +612,11 @@ func (e *Executor) deviceCall(L *lua.LState, chain []string) int {
 		Attribute: action,
 		Data:      params,
 		Timestamp: time.Now(),
+	}
+	if parent, ok := L.GetGlobal("event").(*lua.LTable); ok {
+		if n, ok := parent.RawGetString("id").(lua.LNumber); ok {
+			event.ID = uint64(n)
+		}
 	}
 
 	// Execute action script in a new Lua state, bounded by the caller's deadline

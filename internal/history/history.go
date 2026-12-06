@@ -4,6 +4,7 @@ package history
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"sort"
 	"strconv"
@@ -229,4 +230,17 @@ func Hysteresis(prev, havePrev bool, v, low, high float64) bool {
 	default:
 		return false
 	}
+}
+
+// LooseEqual compares numbers numerically and everything else as
+// case-insensitive text ("ON" == "on", true == "true", 1 == "1").
+func LooseEqual(a, b interface{}) bool {
+	if _, isStr := a.(string); !isStr {
+		if x, ok := Numeric(a); ok {
+			if y, ok := Numeric(b); ok {
+				return x == y
+			}
+		}
+	}
+	return strings.EqualFold(fmt.Sprint(a), fmt.Sprint(b))
 }

@@ -252,7 +252,20 @@ func (e *Executor) sceneApply(L *lua.LState) int {
 		L.Push(lua.LString("scenes not available"))
 		return 2
 	}
-	if err := e.scenes.Apply(name, e.deviceManager.Set); err != nil {
+	event, _ := L.GetGlobal("event").(*lua.LTable)
+	var eventID uint64
+	if event != nil {
+		if n, ok := event.RawGetString("id").(lua.LNumber); ok {
+			eventID = uint64(n)
+		}
+	}
+	set := func(id string, attrs map[string]interface{}) error {
+		if e.recorder != nil {
+			e.recorder.RecordCommand(eventID, "scene:"+name, "", id, attrs)
+		}
+		return e.deviceManager.Set(id, attrs)
+	}
+	if err := e.scenes.Apply(name, set); err != nil {
 		logger.Error("[LUA] scene.apply: %v", err)
 		L.Push(lua.LFalse)
 		L.Push(lua.LString(err.Error()))

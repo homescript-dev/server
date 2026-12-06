@@ -22,8 +22,16 @@ func New(basePath string, pool *executor.Pool) *Router {
 	return &Router{
 		basePath: basePath,
 		pool:     pool,
-		journal:  NewJournal(500),
+		journal:  NewJournal(5000),
 	}
+}
+
+// rel returns path relative to the config directory (for display).
+func (r *Router) rel(path string) string {
+	if rel, err := filepath.Rel(r.basePath, path); err == nil {
+		return rel
+	}
+	return path
 }
 
 // Journal returns the recent-events journal.
@@ -43,7 +51,7 @@ func (r *Router) RunScript(relPath string, event *types.Event) error {
 	if _, err := os.Stat(path); err != nil {
 		return err
 	}
-	r.journal.Add(event, 1)
+	r.journal.Add(event, []string{r.rel(path)})
 	if r.pool == nil {
 		return fmt.Errorf("no worker pool")
 	}
@@ -58,7 +66,11 @@ func (r *Router) GetBasePath() string {
 // RouteEvent finds and executes scripts for the given event
 func (r *Router) RouteEvent(event *types.Event) {
 	scripts := r.findScripts(event)
-	r.journal.Add(event, len(scripts))
+	names := make([]string, len(scripts))
+	for i, s := range scripts {
+		names[i] = r.rel(s)
+	}
+	r.journal.Add(event, names)
 
 	if len(scripts) == 0 {
 		// More detailed debug info for device events

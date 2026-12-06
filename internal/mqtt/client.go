@@ -274,6 +274,7 @@ func (c *Client) makeDeviceHandler(dev *types.Device) mqtt.MessageHandler {
 			}
 
 			prev, hadPrev := previous[attr]
+			changed := !hadPrev || !reflect.DeepEqual(prev, value)
 			event := &types.Event{
 				Source:    "device",
 				Type:      "state_change",
@@ -285,7 +286,15 @@ func (c *Client) makeDeviceHandler(dev *types.Device) mqtt.MessageHandler {
 				},
 				Timestamp: time.Now(),
 				Previous:  prev,
-				Changed:   !hadPrev || !reflect.DeepEqual(prev, value),
+				Changed:   changed,
+			}
+			// Was this change caused by a command we sent?
+			if changed && c.router != nil {
+				if cmd := c.router.Journal().Attribute(dev.ID, attr, value, event.Timestamp); cmd != nil {
+					event.CauseID = cmd.EventID
+					event.CauseCommand = cmd.Seq
+					event.CauseScript = cmd.Script
+				}
 			}
 
 			// Copy all state data to event

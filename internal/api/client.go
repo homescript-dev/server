@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"homescript-server/internal/ai"
 	"homescript-server/internal/events"
 	"homescript-server/internal/logger"
 	"homescript-server/internal/scenes"
@@ -18,9 +19,10 @@ import (
 
 // Client talks to the control API.
 type Client struct {
-	base  string
-	token string
-	http  *http.Client
+	base   string
+	token  string
+	http   *http.Client
+	slowHC *http.Client // AI requests can take minutes
 }
 
 // NewClient creates a client for addr ("host:port" or a URL).
@@ -29,9 +31,10 @@ func NewClient(addr, token string) *Client {
 		addr = "http://" + addr
 	}
 	return &Client{
-		base:  strings.TrimRight(addr, "/"),
-		token: token,
-		http:  &http.Client{Timeout: 5 * time.Second},
+		base:   strings.TrimRight(addr, "/"),
+		token:  token,
+		http:   &http.Client{Timeout: 5 * time.Second},
+		slowHC: &http.Client{Timeout: 10 * time.Minute},
 	}
 }
 
@@ -58,7 +61,11 @@ func (c *Client) do(method, path string, query url.Values, body, out interface{}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.http.Do(req)
+	hc := c.http
+	if strings.HasPrefix(path, "/api/ai/") {
+		hc = c.slowHC
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
@@ -119,6 +126,37 @@ func (c *Client) ApplyScene(name string) error {
 func (c *Client) Events(since uint64) (out []events.JournalEntry, err error) {
 	err = c.do("GET", "/api/events", url.Values{"since": {fmt.Sprint(since)}}, nil, &out)
 	return
+}
+
+func (c *Client) Trace(id uint64) (out events.Trace, err error) {
+	err = c.do("GET", "/api/trace", url.Values{"id": {fmt.Sprint(id)}}, nil, &out)
+	return
+}
+
+func (c *Client) Why(device string) (out events.Trace, err error) {
+	err = c.do("GET", "/api/why", url.Values{"device": {device}}, nil, &out)
+	return
+}
+
+func (c *Client) Generate(prompt string) (out ai.Proposal, err error) {
+	err = c.do("POST", "/api/ai/generate", nil, map[string]string{"prompt": prompt}, &out)
+	return
+}
+
+func (c *Client) ApplyProposal(id string) (written []string, err error) {
+	var out struct {
+		Written []string `json:"written"`
+	}
+	err = c.do("POST", "/api/ai/apply", url.Values{"id": {id}}, nil, &out)
+	return out.Written, err
+}
+
+func (c *Client) Explain(eventID uint64) (string, error) {
+	var out struct {
+		Text string `json:"text"`
+	}
+	err := c.do("POST", "/api/ai/explain", url.Values{"id": {fmt.Sprint(eventID)}}, nil, &out)
+	return out.Text, err
 }
 
 func (c *Client) Logs(since uint64) (out []logger.Entry, err error) {

@@ -15,6 +15,8 @@ Event-driven automation server for MQTT-speaking devices with Lua scripting.
 - **Value dynamics**: history, stats, trend (rising/falling/stable), hysteresis
 - **Scenes** and **`device.wait`** (react when a device reaches a state)
 - **TUI console** (`homescript-server console`) for devices, timers, events and logs
+- **"Why did this happen?"** — causal tracing from a device change back to the script, timer and event behind it
+- **AI automations** — describe an automation in words, get a validated Lua script (Claude API or a local model)
 
 ## Quick Start
 
@@ -292,6 +294,8 @@ event.topic     -- MQTT topic (if applicable)
 event.data      -- event payload (Lua table)
 event.previous  -- device events: previous value of the attribute (nil if unknown)
 event.changed   -- device events: false when the device re-sent the same value
+event.caused_by -- device events: script/scene/"console" whose command caused this change
+event.id        -- journal id (see tracing)
 ```
 
 ### Example Scripts
@@ -635,9 +639,55 @@ MQTT subscriptions are updated accordingly. A broken file keeps the previous ver
 # in Docker
 docker exec -it homescript-server ./homescript-server console
 ```
-Tabs: devices (Enter for details with per-attribute trend and stats, `t` toggles),
-timers (`d` cancels), events (live, with previous → new values), logs and scenes
-(Enter applies). `/` filters, `r` reloads configuration, `q` quits.
+Tabs: devices (Enter for details with per-attribute trend and stats, `w` why, `t` toggles),
+timers (`d` cancels), events (live, with previous → new values, Enter traces), logs and scenes
+(Enter applies). `a` asks the AI for an automation, `/` filters, `r` reloads
+configuration, `q` quits.
+
+### Tracing: why did this happen?
+
+Every device command sent by a script, scene or the console is recorded.
+When a device then reports a matching state change (within 30 seconds), the
+change is linked to the command, the command to the event whose script sent
+it, and so on. In the console press `w` on a device (latest change) or Enter
+on an event to see the chain:
+
+```
+#3 23:48:16  device  lamp.state  OFF → ON
+  ← set lamp {state=ON} by events/device/motion/occupancy/light.lua (timer lamp_on) at 23:48:16
+    ← #2 23:48:15  device  motion.occupancy  = true
+      ← the device reported it itself (physical switch, sensor, another app)
+```
+
+Scripts can use `event.caused_by` to ignore changes they caused themselves.
+The journal is in memory (last 5000 events). API: `GET /api/why?device=lamp`,
+`GET /api/trace?id=<event>`.
+
+### AI automations
+
+Press `a` in the console and describe what you want ("turn the hall light off
+5 minutes after the last motion, but only after sunset"). The model gets the
+Lua API reference, your devices with their current state, scenes and existing
+scripts, and returns files. Before you see them the server compiles every Lua
+script, checks YAML and device ids, and sends problems back to the model to
+fix (up to 3 attempts). Nothing is written until you press `y`; replaced files
+are kept as `<name>.bak-<time>`. In a trace, `x` asks the AI to explain it.
+
+```bash
+# Claude API (default): `ant auth login` or ANTHROPIC_API_KEY
+./homescript-server run ... --ai-provider claude [--ai-model claude-opus-5-5] --ai-language Russian
+
+# Local model, nothing leaves your network (Ollama, llama.cpp, LM Studio, vLLM)
+./homescript-server run ... --ai-provider local --ai-url http://localhost:11434/v1 --ai-model qwen2.5-coder:14b
+
+# Off
+./homescript-server run ... --ai-provider none
+```
+
+With Claude, data about your devices (ids, names, current state) and the
+scripts involved is sent to the Claude API only when you use `a` or `x`.
+Local models write weaker code; the validation loop catches syntax errors and
+unknown devices, but read the result before applying it.
 
 The API listens on localhost by default. If you expose it (`--api 0.0.0.0:7878`),
 set `--api-token`.

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"homescript-server/internal/ai"
 	"homescript-server/internal/api"
 	"homescript-server/internal/events"
 	"homescript-server/internal/history"
@@ -75,6 +76,32 @@ type actionMsg struct {
 	err  error
 }
 
+// overlay is a full-screen text view over the tabs: a trace, an AI
+// proposal or an AI explanation.
+type overlay struct {
+	kind     string // "trace", "proposal"
+	title    string
+	traceID  uint64
+	proposal *ai.Proposal
+	explain  string
+}
+
+type traceMsg struct {
+	trace events.Trace
+	err   error
+}
+
+type proposalMsg struct {
+	p   ai.Proposal
+	err error
+}
+
+type explainMsg struct {
+	id   uint64
+	text string
+	err  error
+}
+
 type console struct {
 	client *api.Client
 	width  int
@@ -103,6 +130,12 @@ type console struct {
 	err     error
 	message string
 	msgTime time.Time
+
+	ov        *overlay
+	prompt    textinput.Model // AI request
+	busy      string          // long-running AI request in progress
+	busySince time.Time
+	lastTrace events.Trace
 }
 
 func newConsole(c *api.Client) *console {
@@ -114,10 +147,16 @@ func newConsole(c *api.Client) *console {
 	fi.Prompt = "filter: "
 	fi.Placeholder = "type to filter, enter to keep, esc to clear"
 
+	pi := textinput.New()
+	pi.Prompt = "AI> "
+	pi.Placeholder = "describe an automation, e.g. turn the hall light off 5 minutes after motion stops"
+	pi.CharLimit = 2000
+
 	return &console{
 		client: c,
 		table:  table.New(table.WithFocused(true), table.WithStyles(st)),
 		filter: fi,
+		prompt: pi,
 		view:   viewport.New(),
 	}
 }
@@ -212,10 +251,50 @@ func (m *console) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.message = msg.text + ": " + msg.err.Error()
 		}
 		return m, m.fetch()
+	case traceMsg:
+		if msg.err != nil {
+			m.flash("Trace", msg.err)
+			return m, nil
+		}
+		id := uint64(0)
+		if len(msg.trace.Chain) > 0 {
+			id = msg.trace.Chain[0].Event.Seq
+		}
+		m.ov = &overlay{kind: "trace", title: "Why", traceID: id}
+		m.view.SetContent(renderTrace(msg.trace, ""))
+		m.view.GotoTop()
+		m.lastTrace = msg.trace
+		return m, nil
+	case explainMsg:
+		m.busy = ""
+		if msg.err != nil {
+			m.flash("AI", msg.err)
+			return m, nil
+		}
+		if m.ov != nil && m.ov.kind == "trace" && m.ov.traceID == msg.id {
+			m.ov.explain = msg.text
+			m.view.SetContent(renderTrace(m.lastTrace, msg.text))
+		}
+		return m, nil
+	case proposalMsg:
+		m.busy = ""
+		if msg.err != nil {
+			m.flash("AI", msg.err)
+			return m, nil
+		}
+		p := msg.p
+		m.ov = &overlay{kind: "proposal", title: "AI proposal", proposal: &p}
+		m.view.SetContent(renderProposal(p, m.width))
+		m.view.GotoTop()
+		return m, nil
 	case tea.KeyPressMsg:
 		return m.key(msg)
 	}
 	return m, nil
+}
+
+func (m *console) flash(what string, err error) {
+	m.message, m.msgTime = what+": "+err.Error(), time.Now()
 }
 
 func appendCapped[T any](dst, src []T, max int) []T {
@@ -227,6 +306,35 @@ func appendCapped[T any](dst, src []T, max int) []T {
 }
 
 func (m *console) key(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if k.String() == "ctrl+c" {
+		return m, tea.Quit
+	}
+	if m.prompt.Focused() {
+		switch k.String() {
+		case "esc":
+			m.prompt.Blur()
+			return m, nil
+		case "enter":
+			text := strings.TrimSpace(m.prompt.Value())
+			m.prompt.Blur()
+			if text == "" {
+				return m, nil
+			}
+			m.prompt.SetValue("")
+			m.busy, m.busySince = "AI is writing the automation", time.Now()
+			c := m.client
+			return m, func() tea.Msg {
+				p, err := c.Generate(text)
+				return proposalMsg{p: p, err: err}
+			}
+		}
+		var cmd tea.Cmd
+		m.prompt, cmd = m.prompt.Update(k)
+		return m, cmd
+	}
+	if m.ov != nil {
+		return m.overlayKey(k)
+	}
 	if m.filter.Focused() {
 		switch k.String() {
 		case "enter":
@@ -270,6 +378,24 @@ func (m *console) key(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.filter.Focus()
 	case "r":
 		return m, m.action("Configuration reloaded", m.client.Reload)
+	case "a":
+		if m.status.AI == "" {
+			m.flash("AI", fmt.Errorf("not configured on the server (--ai-provider)"))
+			return m, nil
+		}
+		if m.busy != "" {
+			return m, nil
+		}
+		return m, m.prompt.Focus()
+	case "w":
+		if key := m.selectedKey(); m.tab == tabDevices && key != "" {
+			c := m.client
+			return m, func() tea.Msg {
+				tr, err := c.Why(key)
+				return traceMsg{trace: tr, err: err}
+			}
+		}
+		return m, nil
 	case "enter":
 		key := m.selectedKey()
 		if key == "" {
@@ -286,6 +412,14 @@ func (m *console) key(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, m.fetch()
 		case tabScenes:
 			return m, m.action("Scene "+key+" applied", func() error { return m.client.ApplyScene(key) })
+		case tabEvents:
+			var id uint64
+			fmt.Sscan(key, &id)
+			c := m.client
+			return m, func() tea.Msg {
+				tr, err := c.Trace(id)
+				return traceMsg{trace: tr, err: err}
+			}
 		}
 		return m, nil
 	case "t":
@@ -311,6 +445,40 @@ func (m *console) key(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m *console) overlayKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ov := m.ov
+	switch k.String() {
+	case "esc", "q", "n":
+		m.ov = nil
+		return m, nil
+	case "x":
+		if ov.kind == "trace" && ov.traceID != 0 && m.busy == "" {
+			if m.status.AI == "" {
+				m.flash("AI", fmt.Errorf("not configured on the server (--ai-provider)"))
+				return m, nil
+			}
+			m.busy, m.busySince = "AI is reading the trace", time.Now()
+			id, c := ov.traceID, m.client
+			return m, func() tea.Msg {
+				text, err := c.Explain(id)
+				return explainMsg{id: id, text: text, err: err}
+			}
+		}
+	case "y":
+		if ov.kind == "proposal" && !ov.proposal.Applied {
+			id := ov.proposal.ID
+			m.ov = nil
+			return m, func() tea.Msg {
+				written, err := m.client.ApplyProposal(id)
+				return actionMsg{text: "Written: " + strings.Join(written, ", "), err: err}
+			}
+		}
+	}
+	var cmd tea.Cmd
+	m.view, cmd = m.view.Update(k)
+	return m, cmd
+}
+
 func (m *console) switchTab(t int) {
 	m.tab, m.detail = t, false
 	m.filter.Blur()
@@ -331,6 +499,7 @@ func (m *console) selectedKey() string {
 // layout sizes the table and viewport: status line, tabs, footer (2 lines).
 func (m *console) layout() {
 	h := max(m.height-4, 3)
+	m.prompt.SetWidth(max(m.width-6, 10))
 	m.table.SetWidth(m.width)
 	m.table.SetHeight(h)
 	m.view.SetWidth(m.width)
@@ -560,13 +729,26 @@ func summary(state map[string]interface{}) string {
 }
 
 func (m *console) help() string {
-	common := "←/→ tabs · ↑/↓ move · / filter · r reload config · q quit"
+	if m.prompt.Focused() {
+		return "enter send · esc cancel"
+	}
+	if m.ov != nil {
+		switch m.ov.kind {
+		case "trace":
+			return "x explain with AI · ↑/↓ scroll · esc back"
+		case "proposal":
+			return "y write files · n/esc discard · ↑/↓ scroll"
+		}
+	}
+	common := "←/→ tabs · ↑/↓ move · / filter · a AI automation · r reload · q quit"
 	switch m.tab {
 	case tabDevices:
 		if m.detail {
 			return "esc back · ↑/↓ scroll · " + common
 		}
-		return "enter details · t toggle · " + common
+		return "enter details · w why · t toggle · " + common
+	case tabEvents:
+		return "enter why · " + common
 	case tabTimers:
 		return "d cancel timer · " + common
 	case tabScenes:
@@ -607,7 +789,7 @@ func (m *console) render() string {
 	}
 	b.WriteString(lipgloss.JoinHorizontal(lipgloss.Top, tabs...) + "\n")
 
-	if m.detail {
+	if m.ov != nil || m.detail {
 		b.WriteString(m.view.View())
 	} else {
 		b.WriteString(m.table.View())
@@ -615,6 +797,10 @@ func (m *console) render() string {
 	b.WriteString("\n")
 
 	switch {
+	case m.prompt.Focused():
+		b.WriteString(m.prompt.View())
+	case m.busy != "":
+		b.WriteString(styleWarn.Render(fmt.Sprintf("%s %s… %ds", spinner(), m.busy, int(time.Since(m.busySince).Seconds()))))
 	case m.err != nil:
 		b.WriteString(styleErr.Render("error: " + m.err.Error()))
 	case m.filter.Focused():
@@ -625,5 +811,122 @@ func (m *console) render() string {
 		b.WriteString(styleDim.Render("filter: " + m.filter.Value() + " (esc clears)"))
 	}
 	b.WriteString("\n" + styleDim.Render(m.help()))
+	return b.String()
+}
+
+func spinner() string {
+	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	return frames[int(time.Now().UnixMilli()/250)%len(frames)]
+}
+
+func describeEvent(e events.JournalEntry) string {
+	target := e.Device
+	if e.Attribute != "" {
+		target += "." + e.Attribute
+	}
+	if target == "" {
+		target = e.Topic
+	}
+	if target == "" {
+		target = e.Type
+	}
+	s := fmt.Sprintf("#%d %s  %s  %s", e.Seq, e.Time.Format("15:04:05"), e.Source, target)
+	if e.Value != nil {
+		if e.Previous != nil && e.Changed {
+			s += "  " + fmtVal(e.Previous) + " → " + fmtVal(e.Value)
+		} else {
+			s += "  = " + fmtVal(e.Value)
+		}
+	}
+	return s
+}
+
+func describeCommand(c events.Command) string {
+	keys := make([]string, 0, len(c.Attrs))
+	for k := range c.Attrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = k + "=" + fmtVal(c.Attrs[k])
+	}
+	s := fmt.Sprintf("set %s {%s} by %s", c.Device, strings.Join(parts, ", "), c.Script)
+	if c.Timer != "" {
+		s += " (timer " + c.Timer + ")"
+	}
+	return s + " at " + c.Time.Format("15:04:05")
+}
+
+func renderTrace(tr events.Trace, explanation string) string {
+	if len(tr.Chain) == 0 {
+		return "no data"
+	}
+	var b strings.Builder
+	ev := tr.Chain[0].Event
+	b.WriteString(styleTitle.Render(describeEvent(ev)) + "\n")
+	if len(ev.ScriptNames) > 0 {
+		b.WriteString(styleDim.Render("  scripts run: "+strings.Join(ev.ScriptNames, ", ")) + "\n")
+	}
+
+	b.WriteString("\n" + styleDim.Render("Why") + "\n")
+	indent := "  "
+	for i, step := range tr.Chain {
+		if i > 0 {
+			b.WriteString(indent + "← " + describeEvent(step.Event) + "\n")
+			indent += "  "
+		}
+		switch {
+		case step.Command != nil:
+			b.WriteString(indent + "← " + describeCommand(*step.Command) + "\n")
+			indent += "  "
+			if step.Command.EventID == 0 {
+				b.WriteString(indent + styleDim.Render("(sent manually)") + "\n")
+			}
+		case i == len(tr.Chain)-1 && step.Event.Source == "device":
+			b.WriteString(indent + styleDim.Render("← the device reported it itself (physical switch, sensor, another app)") + "\n")
+		case i == len(tr.Chain)-1:
+			b.WriteString(indent + styleDim.Render("← "+step.Event.Source+" event") + "\n")
+		}
+	}
+
+	if len(tr.Commands) > 0 || len(tr.Effects) > 0 {
+		b.WriteString("\n" + styleDim.Render("What it caused") + "\n")
+		for _, c := range tr.Commands {
+			b.WriteString("  → " + describeCommand(c) + "\n")
+			for _, e := range tr.Effects {
+				if e.CauseCommand == c.Seq {
+					b.WriteString("      ⇒ " + describeEvent(e) + "\n")
+				}
+			}
+		}
+	}
+
+	if explanation != "" {
+		b.WriteString("\n" + styleOK.Render("AI") + "\n" + explanation + "\n")
+	}
+	return b.String()
+}
+
+func renderProposal(p ai.Proposal, width int) string {
+	var b strings.Builder
+	b.WriteString(styleTitle.Render("Request: ") + p.Prompt + "\n\n")
+	b.WriteString(p.Summary + "\n")
+	if p.Notes != "" {
+		b.WriteString("\n" + styleWarn.Render("Notes: ") + p.Notes + "\n")
+	}
+	b.WriteString(styleDim.Render(fmt.Sprintf("\n%s, %d attempt(s)\n", p.Model, p.Attempts)))
+	rule := strings.Repeat("─", max(min(width, 100)-2, 10))
+	for _, f := range p.Files {
+		label := "new"
+		if f.Exists {
+			label = "REPLACES existing file (backup kept)"
+		}
+		b.WriteString("\n" + styleTitle.Render(f.Path) + "  " + styleWarn.Render(label) + "\n" + styleDim.Render(rule) + "\n")
+		b.WriteString(f.Content)
+		if !strings.HasSuffix(f.Content, "\n") {
+			b.WriteString("\n")
+		}
+	}
 	return b.String()
 }
