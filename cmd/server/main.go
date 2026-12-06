@@ -1,6 +1,9 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"homescript-server/internal/api"
 	"homescript-server/internal/config"
 	"homescript-server/internal/devices"
 	"homescript-server/internal/discovery"
@@ -10,11 +13,15 @@ import (
 	"homescript-server/internal/logger"
 	"homescript-server/internal/mqtt"
 	"homescript-server/internal/scaffold"
+	"homescript-server/internal/scenes"
 	"homescript-server/internal/scheduler"
 	"homescript-server/internal/storage"
+	"homescript-server/internal/version"
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,12 +37,15 @@ var (
 	logLevel   = "error"
 	latitude   = 0.0
 	longitude  = 0.0
+	apiListen  = "127.0.0.1:7878"
+	apiToken   = ""
 )
 
 func main() {
 	rootCmd := &cobra.Command{
-		Use:   "homescript-server",
-		Short: "Smart home automation server with Lua scripting",
+		Use:     "homescript-server",
+		Short:   "Smart home automation server with Lua scripting",
+		Version: version.Version,
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
 			// Initialize logger based on flag value
 			level, err := logger.ParseLevel(logLevel)
@@ -56,8 +66,12 @@ func main() {
 	rootCmd.PersistentFlags().Float64Var(&latitude, "latitude", latitude, "Latitude for sunrise/sunset (auto-detected if not set)")
 	rootCmd.PersistentFlags().Float64Var(&longitude, "longitude", longitude, "Longitude for sunrise/sunset (auto-detected if not set)")
 
+	rootCmd.PersistentFlags().StringVar(&apiListen, "api", apiListen, "Control API address for the console (empty disables)")
+	rootCmd.PersistentFlags().StringVar(&apiToken, "api-token", os.Getenv("HOMESCRIPT_API_TOKEN"), "Control API bearer token (env HOMESCRIPT_API_TOKEN)")
+
 	rootCmd.AddCommand(runCmd())
 	rootCmd.AddCommand(discoverCmd())
+	rootCmd.AddCommand(consoleCmd())
 
 	if err := rootCmd.Execute(); err != nil {
 		logger.Critical("Fatal error: %v", err)
@@ -160,7 +174,8 @@ func runDiscovery(timeout time.Duration) error {
 }
 
 func runServer() error {
-	logger.Info("Starting Smart Home Server...")
+	logger.Info("Starting Smart Home Server %s...", version.Version)
+	started := time.Now()
 
 	// Load device configuration
 	devicesYAMLPath := configPath + "/devices/devices.yaml"
@@ -209,8 +224,17 @@ func runServer() error {
 		logger.Info("Loaded %d HA device config(s)", len(haConfigs))
 	}
 
+	// Scenes: config/scenes/*.yaml
+	sceneManager := scenes.New(filepath.Join(configPath, "scenes"))
+	if err := sceneManager.Load(); err != nil {
+		logger.Warn("Failed to load scenes: %v", err)
+	} else if n := len(sceneManager.List()); n > 0 {
+		logger.Info("Loaded %d scene(s)", n)
+	}
+
 	// Initialize executor with device manager and storage
 	exec := executor.New(store, deviceManager, configPath)
+	exec.SetScenes(sceneManager)
 	pool := executor.NewPool(exec, 10, 100)
 
 	// Initialize event router with worker pool
@@ -241,6 +265,9 @@ func runServer() error {
 	// Wire executor and scheduler before any script can run.
 	exec.SetScheduler(sched)
 	sched.SetExecutor(exec)
+	sched.SetPersistence(store, router.RunScript)
+	sched.SetStateGetter(deviceManager.Get)
+	deviceManager.OnStateChange(sched.CheckWaiters)
 
 	// Shutdown runs in reverse: MQTT (stop new events) -> scheduler -> pool -> storage.
 	pool.Start()
@@ -258,6 +285,46 @@ func runServer() error {
 	}
 	defer mqttClient.Disconnect()
 
+	// Hot reload of devices.yaml, ha_configs.json and scenes.
+	var reloadMu sync.Mutex
+	reload := func() error {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		return reloadConfig(devicesYAMLPath, haConfigsPath, deviceManager, sceneManager, mqttClient)
+	}
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		config.Watch([]string{devicesYAMLPath, haConfigsPath, sceneManager.Dir()}, 3*time.Second, stopWatch, func() {
+			logger.Info("Configuration changed, reloading")
+			if err := reload(); err != nil {
+				logger.Error("Reload failed: %v", err)
+			}
+		})
+	}()
+	defer func() { close(stopWatch); <-watchDone }()
+
+	// Control API for the console.
+	if apiListen != "" {
+		apiServer := api.New(api.Deps{
+			Version:       version.Version,
+			Started:       started,
+			MQTTConnected: mqttClient.IsConnected,
+			Devices:       deviceManager,
+			Scheduler:     sched,
+			Scenes:        sceneManager,
+			Journal:       router.Journal(),
+			Reload:        reload,
+			RunScript:     router.RunScript,
+		}, apiToken)
+		if err := apiServer.Start(apiListen); err != nil {
+			logger.Error("Control API disabled: %v", err)
+		} else {
+			defer apiServer.Stop()
+		}
+	}
+
 	logger.Info("Server is running. Press Ctrl+C to stop.")
 
 	// Wait for interrupt signal
@@ -267,4 +334,38 @@ func runServer() error {
 
 	logger.Info("Shutting down...")
 	return nil
+}
+
+// reloadConfig re-reads device and HA configs and scenes, then resyncs MQTT
+// subscriptions. A broken devices.yaml leaves the current devices in place.
+func reloadConfig(devicesPath, haPath string, dm *devices.Manager, sm *scenes.Manager, client *mqtt.Client) error {
+	var errs []error
+
+	cfg, err := config.LoadDevicesYAML(devicesPath)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("devices: %w", err))
+	} else {
+		added, removed := dm.Reload(cfg.Devices)
+		logger.Info("Devices reloaded: %d total, %d added, %d removed", len(cfg.Devices), added, removed)
+	}
+
+	if haConfigs, err := config.LoadHAConfigs(haPath); err != nil {
+		errs = append(errs, fmt.Errorf("ha configs: %w", err))
+	} else {
+		dm.GetHAManager().ReplaceAll(haConfigs)
+		logger.Info("HA configs reloaded: %d", len(haConfigs))
+	}
+
+	if err := sm.Load(); err != nil {
+		errs = append(errs, err)
+	} else {
+		logger.Info("Scenes reloaded: %d", len(sm.List()))
+	}
+
+	if client.IsConnected() {
+		if err := client.SubscribeToDevices(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

@@ -103,3 +103,64 @@ func (s *Storage) List(prefix string) ([]string, error) {
 func (s *Storage) Close() error {
 	return s.db.Close()
 }
+
+var timersBucket = []byte("timers")
+
+// TimerRecord is a persisted timer. Persistent timers run a script file
+// (relative to the config directory) instead of a Lua closure, so they can
+// survive restarts.
+type TimerRecord struct {
+	ID       string                 `json:"id"`
+	Script   string                 `json:"script"`
+	Data     map[string]interface{} `json:"data,omitempty"`
+	Next     time.Time              `json:"next"`
+	Interval time.Duration          `json:"interval,omitempty"` // > 0 for recurring timers
+	At       string                 `json:"at,omitempty"`       // "HH:MM" for daily timers
+	CatchUp  bool                   `json:"catch_up"`           // fire once on start if missed
+}
+
+// SaveTimer stores or replaces a persistent timer.
+func (s *Storage) SaveTimer(rec TimerRecord) error {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(timersBucket)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(rec.ID), data)
+	})
+}
+
+// DeleteTimer removes a persistent timer (no error if absent).
+func (s *Storage) DeleteTimer(id string) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(timersBucket)
+		if b == nil {
+			return nil
+		}
+		return b.Delete([]byte(id))
+	})
+}
+
+// LoadTimers returns all persistent timers.
+func (s *Storage) LoadTimers() ([]TimerRecord, error) {
+	var out []TimerRecord
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(timersBucket)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, v []byte) error {
+			var rec TimerRecord
+			if err := json.Unmarshal(v, &rec); err != nil {
+				return fmt.Errorf("timer %s: %w", k, err)
+			}
+			out = append(out, rec)
+			return nil
+		})
+	})
+	return out, err
+}

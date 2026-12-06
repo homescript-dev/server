@@ -10,6 +10,11 @@ Event-driven automation server for MQTT-speaking devices with Lua scripting.
 - **Persistent state storage** using bbolt
 - **Event-driven architecture** with worker pool
 - **Instantly available Lua scripts' changes**
+- **Hot reload** of `devices.yaml`, `ha_configs.json` and scenes without restart
+- **Persistent timers** that survive restarts, debounce and throttle
+- **Value dynamics**: history, stats, trend (rising/falling/stable), hysteresis
+- **Scenes** and **`device.wait`** (react when a device reaches a state)
+- **TUI console** (`homescript-server console`) for devices, timers, events and logs
 
 ## Quick Start
 
@@ -217,7 +222,38 @@ device.set("device_id", {state = "ON", brightness = 200})
 
 -- Call device action
 device.call("device_id", "toggle", {})
+
+-- History and dynamics of numeric attributes (kept in memory, 24h)
+local points = device.history("sensor", "temperature", 3600) -- { {t=unix, v=21.5}, ... }
+local st = device.stats("sensor", "temperature", 3600)
+-- st = {count, first, last, min, max, avg, delta, rate_per_min, trend, since, until} or nil
+local trend, rate = device.trend("sensor", "temperature", 900) -- "rising"|"falling"|"stable", units/min
+-- optional 4th argument: minimum change over the window to count as a trend
+-- (default 0.5% of the mean, so sensor noise reads as "stable")
+
+-- Wait for a condition (non-blocking): on_match runs as soon as the state
+-- matches (or right away if it already does), on_timeout otherwise.
+device.wait("door", {contact = true}, 60,
+    function() log.info("door closed") end,
+    function() log.warn("door still open after a minute") end)
+-- operators: {temperature = {gte = 25}}, also gt, lt, lte, eq, ne;
+-- strings compare case-insensitively ("ON" == "on")
 ```
+
+#### Scenes (`config/scenes/<name>.yaml`)
+```yaml
+description: Movie time
+devices:
+  living_room_lamp: {state: "ON", brightness: 40}
+  tv: {state: "ON"}
+```
+```lua
+scene.apply("movie")                       -- true | false, err
+scene.list()                               -- {"movie", ...}
+scene.capture("evening", {"lamp", "tv"})   -- save current state as config/scenes/evening.yaml
+scene.capture("evening", {"lamp"}, {"state", "brightness"}) -- only these attributes
+```
+Scene files are reloaded automatically when they change.
 
 #### State API (Persistent Storage)
 ```lua
@@ -229,6 +265,13 @@ state.set("my.key", {value = 123, timestamp = os.time()})
 
 -- Delete state
 state.delete("my.key")
+
+-- Hysteresis: true once value >= high, false once value <= low, unchanged in
+-- between (no flapping around one threshold). Stored, survives restarts.
+local hot, changed = state.hysteresis("bathroom_fan", event.data.humidity, 60, 70)
+if changed then
+    device.set("bathroom_fan", {state = hot and "ON" or "OFF"})
+end
 ```
 
 #### Log API
@@ -247,6 +290,8 @@ event.device    -- device ID (if applicable)
 event.attribute -- attribute name (if applicable)
 event.topic     -- MQTT topic (if applicable)
 event.data      -- event payload (Lua table)
+event.previous  -- device events: previous value of the attribute (nil if unknown)
+event.changed   -- device events: false when the device re-sent the same value
 ```
 
 ### Example Scripts
@@ -445,6 +490,40 @@ for i, id in ipairs(active_timers) do
 end
 ```
 
+#### `timer.debounce(key, seconds, callback)`
+Run `callback` once calls stop for `seconds` (every call restarts the delay):
+```lua
+-- turn the light off 5 minutes after the LAST motion event
+timer.debounce("hall_motion", 300, function()
+    device.set("hall_light", {state = "OFF"})
+end)
+```
+
+#### `timer.throttle(key, seconds)`
+Returns `true` at most once per `seconds` for the key (shared by all scripts):
+```lua
+if timer.throttle("leak_alert", 600) then
+    log.error("Water leak!")  -- not more often than every 10 minutes
+end
+```
+
+#### `timer.schedule{...}` — persistent timers
+Closure timers live in memory and are lost on restart. Persistent timers are
+stored in the database and run a **script file** instead of a function:
+```lua
+timer.schedule{
+    id = "garden_water",                 -- required, re-scheduling replaces it
+    script = "events/garden/water.lua",  -- relative to the config directory
+    data = {zone = 2},                   -- available as event.data in the script
+    daily = "06:30",                     -- or: after = 3600 | at = "18:00" | every = 900
+    catch_up = true,                     -- run once on start if missed while stopped (default true)
+}
+timer.cancel("garden_water")
+```
+The script receives `event.source == "timer"`, `event.data.timer_id` and `data`.
+With `catch_up = false`, a missed one-time timer is dropped and a missed
+recurring one moves to its next run.
+
 **Features**:
 - ✅ **Closures** - callbacks can access parent scope variables
 - ✅ **Auto-ID** - IDs generated automatically or use custom IDs
@@ -538,6 +617,30 @@ Flags:
   --latitude float      Latitude for sunrise/sunset (auto-detected from IP if 0.0 or omitted)
   --longitude float     Longitude for sunrise/sunset (auto-detected from IP if 0.0 or omitted)
 ```
+
+Control API flags (also used by `console`):
+```
+  --api string          Control API address (default "127.0.0.1:7878", empty disables)
+  --api-token string    Bearer token for the API (env HOMESCRIPT_API_TOKEN)
+```
+
+Configuration files (`config/devices/devices.yaml`, `config/devices/ha_configs.json`,
+`config/scenes/*.yaml`) are watched and reloaded a few seconds after they change;
+MQTT subscriptions are updated accordingly. A broken file keeps the previous version.
+
+### Console
+```bash
+./homescript-server console [--api 127.0.0.1:7878] [--api-token ...]
+
+# in Docker
+docker exec -it homescript-server ./homescript-server console
+```
+Tabs: devices (Enter for details with per-attribute trend and stats, `t` toggles),
+timers (`d` cancels), events (live, with previous → new values), logs and scenes
+(Enter applies). `/` filters, `r` reloads configuration, `q` quits.
+
+The API listens on localhost by default. If you expose it (`--api 0.0.0.0:7878`),
+set `--api-token`.
 
 **Location Auto-Detection**: If coordinates are not specified (0.0), the server will attempt to detect your location from your public IP address using the free ip-api.com service. This provides approximate coordinates for sunrise/sunset calculations.
 

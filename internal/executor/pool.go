@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"fmt"
 	"homescript-server/internal/logger"
 	"homescript-server/internal/types"
 	"sync"
@@ -43,23 +44,23 @@ func (p *Pool) Start() {
 	logger.Debug("Started %d workers", p.workers)
 }
 
-// Submit adds a task to the queue
-func (p *Pool) Submit(task Task) {
+// Submit adds a task to the queue. It never blocks; it fails when the
+// pool is stopped or the queue is full.
+func (p *Pool) Submit(task Task) error {
 	p.mu.RLock()
 	stopped := p.stopped
 	p.mu.RUnlock()
 	if stopped {
-		logger.Warn("Pool is stopped, task rejected")
-		return
+		return fmt.Errorf("pool is stopped, task rejected: %s", task.ScriptPath)
 	}
 
 	select {
 	case p.taskQueue <- task:
-		// Task queued successfully
+		return nil
 	case <-p.stopChan:
-		logger.Warn("Pool is stopped, task rejected")
+		return fmt.Errorf("pool is stopped, task rejected: %s", task.ScriptPath)
 	default:
-		logger.Warn("Task queue full, dropping task for script: %s", task.ScriptPath)
+		return fmt.Errorf("task queue full, dropping task for script: %s", task.ScriptPath)
 	}
 }
 
