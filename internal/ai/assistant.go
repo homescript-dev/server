@@ -17,9 +17,6 @@ import (
 	"homescript-server/internal/events"
 	"homescript-server/internal/scenes"
 	"homescript-server/internal/types"
-
-	lua "github.com/yuin/gopher-lua"
-	"gopkg.in/yaml.v3"
 )
 
 //go:embed reference.md
@@ -103,7 +100,7 @@ var generateSchema = map[string]any{
 			"items": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":    map[string]any{"type": "string", "description": "Path relative to the config directory, under events/ or scenes/"},
+					"path":    map[string]any{"type": "string", "description": "Path relative to the config directory, under events/, scenes/, modes/ or rooms/"},
 					"content": map[string]any{"type": "string", "description": "Complete file content"},
 				},
 				"required":             []string{"path", "content"},
@@ -117,12 +114,14 @@ var generateSchema = map[string]any{
 }
 
 type generated struct {
-	Summary string `json:"summary"`
-	Files   []struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
-	} `json:"files"`
-	Notes string `json:"notes"`
+	Summary string    `json:"summary"`
+	Files   []genFile `json:"files"`
+	Notes   string    `json:"notes"`
+}
+
+type genFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
 }
 
 const maxAttempts = 3
@@ -192,46 +191,7 @@ func (a *Assistant) validate(g generated) []string {
 		}
 		seen[clean] = true
 
-		switch {
-		case strings.HasPrefix(clean, "events/"):
-			if !strings.HasSuffix(clean, ".lua") {
-				problems = append(problems, clean+": scripts under events/ must end with .lua")
-				continue
-			}
-			L := lua.NewState(lua.Options{SkipOpenLibs: true})
-			if _, err := L.LoadString(f.Content); err != nil {
-				problems = append(problems, fmt.Sprintf("%s: Lua syntax error: %v", clean, err))
-			}
-			L.Close()
-			for _, m := range deviceRef.FindAllStringSubmatch(f.Content, -1) {
-				if !known[m[1]] {
-					problems = append(problems, fmt.Sprintf("%s: unknown device id %q", clean, m[1]))
-				}
-			}
-			if parts := strings.Split(clean, "/"); len(parts) >= 3 && parts[1] == "device" && !known[parts[2]] {
-				problems = append(problems, fmt.Sprintf("%s: unknown device id %q in path", clean, parts[2]))
-			}
-		case strings.HasPrefix(clean, "scenes/"):
-			if !strings.HasSuffix(clean, ".yaml") {
-				problems = append(problems, clean+": scenes must end with .yaml")
-				continue
-			}
-			var sc scenes.Scene
-			if err := yaml.Unmarshal([]byte(f.Content), &sc); err != nil {
-				problems = append(problems, fmt.Sprintf("%s: YAML error: %v", clean, err))
-				continue
-			}
-			if len(sc.Devices) == 0 {
-				problems = append(problems, clean+": scene has no devices")
-			}
-			for id := range sc.Devices {
-				if !known[id] {
-					problems = append(problems, fmt.Sprintf("%s: unknown device id %q", clean, id))
-				}
-			}
-		default:
-			problems = append(problems, clean+": files must be under events/ or scenes/")
-		}
+		problems = append(problems, a.validateFile(clean, f.Content, known, g)...)
 	}
 	return problems
 }
@@ -436,6 +396,22 @@ func (a *Assistant) systemPrompt() string {
 		}
 	}
 
+	if names := listDirs(filepath.Join(a.configPath, "modes")); len(names) > 0 {
+		fmt.Fprintf(&b, "\n## Modes\n%s\n", strings.Join(names, ", "))
+	}
+	for _, room := range listDirs(filepath.Join(a.configPath, "rooms")) {
+		if entries, err := os.ReadDir(filepath.Join(a.configPath, "rooms", room)); err == nil {
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			if !strings.Contains(b.String(), "\n## Rooms\n") {
+				b.WriteString("\n## Rooms\n")
+			}
+			fmt.Fprintf(&b, "- %s: %s\n", room, strings.Join(names, ", "))
+		}
+	}
+
 	existing := a.listScripts()
 	if len(existing) > 0 {
 		b.WriteString("\n## Existing scripts\n")
@@ -470,9 +446,8 @@ func compactState(state map[string]interface{}) map[string]interface{} {
 
 func (a *Assistant) listScripts() []string {
 	var out []string
-	root := filepath.Join(a.configPath, "events")
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".lua") {
+	_ = filepath.WalkDir(a.configPath, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".lua") && !strings.Contains(path, string(filepath.Separator)+".") {
 			if rel, err := filepath.Rel(a.configPath, path); err == nil {
 				out = append(out, filepath.ToSlash(rel))
 			}

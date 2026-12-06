@@ -167,3 +167,42 @@ func TestLocalProviderOpenAICompatible(t *testing.T) {
 		t.Errorf("request = %v", got)
 	}
 }
+
+func TestValidateLinksModesRooms(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "scenes"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scenes", "evening.yaml"), []byte("devices: {}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	a := New(nil, dir, fakeDevices{}, nil, "")
+	known := map[string]bool{"motion": true, "lamp": true}
+	ok := generated{Files: []genFile{
+		{Path: "events/device/motion/occupancy/true", Content: "../../../../scenes/evening.yaml"},
+		{Path: "events/device/motion/occupancy/night", Content: `..\..\..\..\modes\night`},
+		{Path: "modes/night/enter/10-evening", Content: "../../../scenes/evening.yaml\n"},
+		{Path: "modes/night/events/device/lamp/state/off.lua", Content: "log.info('x')"},
+		{Path: "rooms/kitchen/lamp", Content: ""},
+		{Path: "rooms/downstairs/kitchen", Content: "../kitchen"},
+	}}
+	for _, f := range ok.Files {
+		if p := a.validateFile(f.Path, f.Content, known, ok); len(p) > 0 {
+			t.Errorf("%s: unexpected problems %v", f.Path, p)
+		}
+	}
+	bad := map[string]string{
+		"events/device/motion/occupancy/x":    "../../../../scenes/nope.yaml",
+		"events/device/motion/occupancy/y":    "/etc/passwd",
+		"events/device/motion/occupancy/z":    "../../../../../outside",
+		"events/device/motion/occupancy/a.sh": "echo",
+		"rooms/kitchen/fridge":                "",
+		"rooms/kitchen/up":                    "../../scenes/evening.yaml",
+		"devices.yaml":                        "x",
+	}
+	for path, content := range bad {
+		if p := a.validateFile(path, content, known, ok); len(p) == 0 {
+			t.Errorf("%s accepted", path)
+		}
+	}
+}

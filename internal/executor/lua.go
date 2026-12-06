@@ -63,7 +63,13 @@ type Executor struct {
 	hysteresisMu sync.Mutex // serializes read-modify-write of hysteresis state
 
 	recorder CommandRecorder
+
+	home  HomeAPI
+	rooms RoomsAPI
+	modes ModesAPI
 }
+
+var errNoHome = errors.New("not available")
 
 // CommandRecorder records device commands for tracing (events.Journal).
 type CommandRecorder interface {
@@ -87,7 +93,15 @@ func (e *Executor) relScript(path string) string {
 }
 
 // tracedSet sends a device command on behalf of a script and records it.
-func (e *Executor) tracedSet(L *lua.LState, event *types.Event, script, id string, attrs map[string]interface{}) error {
+func (e *Executor) tracedSet(L *lua.LState, event *types.Event, script, id string, attrs map[string]interface{}, force bool) error {
+	if e.home != nil {
+		var eventID uint64
+		if event != nil {
+			eventID = event.ID
+		}
+		_, timer := luaOrigin(L)
+		return e.home.SetDevice(eventID, script, timer, force, id, attrs)
+	}
 	if e.recorder != nil {
 		timer := ""
 		if v, ok := L.GetGlobal(traceTimerGlobal).(lua.LString); ok {
@@ -370,6 +384,9 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string
 	if event.CauseScript != "" {
 		eventTable.RawSetString("caused_by", lua.LString(event.CauseScript))
 	}
+	if event.Manual {
+		eventTable.RawSetString("manual", lua.LTrue)
+	}
 
 	// Event data - convert all values properly
 	dataTable := L.NewTable()
@@ -397,6 +414,8 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string
 	L.SetField(deviceTable, "call", L.NewFunction(func(L *lua.LState) int {
 		return e.deviceCall(L, chain)
 	}))
+	L.SetField(deviceTable, "manual", L.NewFunction(e.deviceManual))
+	L.SetField(deviceTable, "release", L.NewFunction(e.deviceRelease))
 	L.SetField(deviceTable, "history", L.NewFunction(e.deviceHistory))
 	L.SetField(deviceTable, "stats", L.NewFunction(e.deviceStats))
 	L.SetField(deviceTable, "trend", L.NewFunction(e.deviceTrend))
@@ -421,6 +440,8 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string
 	L.SetField(timerTable, "debounce", L.NewFunction(e.timerDebounce))
 	L.SetField(timerTable, "throttle", L.NewFunction(e.timerThrottle))
 	L.SetGlobal("timer", timerTable)
+
+	e.registerHomeAPI(L, script)
 
 	// Scene API
 	sceneTable := L.NewTable()
@@ -551,10 +572,11 @@ func (e *Executor) deviceSet(L *lua.LState, event *types.Event, script string) i
 		}
 	})
 
-	if err := e.tracedSet(L, event, script, id, attrs); err != nil {
+	err := e.tracedSet(L, event, script, id, attrs, optForce(L, 3))
+	if err != nil && !strings.Contains(err.Error(), "manual override") {
 		logger.Error("Failed to set device %s: %v", id, err)
 	}
-	return 0
+	return pushResult(L, err)
 }
 
 // safeJoin joins elements under base and rejects results escaping base.

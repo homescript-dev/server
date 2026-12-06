@@ -11,12 +11,16 @@ import (
 	"homescript-server/internal/events"
 	"homescript-server/internal/executor"
 	"homescript-server/internal/geolocation"
+	"homescript-server/internal/home"
 	"homescript-server/internal/logger"
+	"homescript-server/internal/modes"
 	"homescript-server/internal/mqtt"
+	"homescript-server/internal/rooms"
 	"homescript-server/internal/scaffold"
 	"homescript-server/internal/scenes"
 	"homescript-server/internal/scheduler"
 	"homescript-server/internal/storage"
+	"homescript-server/internal/types"
 	"homescript-server/internal/version"
 	"log"
 	"os"
@@ -31,16 +35,17 @@ import (
 )
 
 var (
-	configPath = "./config"
-	dbPath     = "./data/state.db"
-	mqttBroker = "tcp://localhost:1883"
-	mqttUser   = ""
-	mqttPass   = ""
-	logLevel   = "error"
-	latitude   = 0.0
-	longitude  = 0.0
-	apiListen  = "127.0.0.1:7878"
-	apiToken   = ""
+	configPath     = "./config"
+	dbPath         = "./data/state.db"
+	mqttBroker     = "tcp://localhost:1883"
+	mqttUser       = ""
+	mqttPass       = ""
+	logLevel       = "error"
+	latitude       = 0.0
+	longitude      = 0.0
+	manualOverride = 30 * time.Minute
+	apiListen      = "127.0.0.1:7878"
+	apiToken       = ""
 
 	aiProvider = "claude"
 	aiModel    = ""
@@ -82,6 +87,8 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&aiURL, "ai-url", aiURL, "Base URL of the local OpenAI-compatible server")
 	rootCmd.PersistentFlags().StringVar(&aiKey, "ai-key", os.Getenv("HOMESCRIPT_AI_KEY"), "API key for the AI provider (env HOMESCRIPT_AI_KEY; claude also uses ANTHROPIC_API_KEY or `ant auth login`)")
 	rootCmd.PersistentFlags().StringVar(&aiLanguage, "ai-language", aiLanguage, "Language of AI explanations")
+
+	rootCmd.PersistentFlags().DurationVar(&manualOverride, "manual-override", manualOverride, "After a device is changed by hand, automations leave it alone this long (0 disables; per device: manual_override in devices.yaml)")
 
 	rootCmd.AddCommand(runCmd())
 	rootCmd.AddCommand(discoverCmd())
@@ -254,6 +261,28 @@ func runServer() error {
 	// Initialize event router with worker pool
 	router := events.New(configPath, pool)
 	exec.SetRecorder(router.Journal())
+
+	// Modes, rooms and the command path shared by scripts, links and the console.
+	modeManager := modes.New(configPath)
+	roomReader := rooms.New(configPath)
+	deviceManager.SetManualDefault(manualOverride)
+	homeCtl := &home.Home{
+		Devices:   deviceManager,
+		Scenes:    sceneManager,
+		Modes:     modeManager,
+		Rooms:     roomReader,
+		Journal:   router.Journal(),
+		RunScript: router.RunScript,
+		Route:     router.RouteEvent,
+	}
+	exec.SetHome(homeCtl, roomReader, modeManager)
+	router.ModeEventsDir = modeManager.EventsDir
+	router.OnLink = func(ev *types.Event, link, target string) {
+		runLink(homeCtl, modeManager, router, ev, link, target)
+	}
+	if cur := modeManager.Current(); cur != "" {
+		logger.Info("Mode: %s", cur)
+	}
 	logger.Debug("Event router initialized")
 
 	// Auto-detect location if coordinates not specified
@@ -338,6 +367,9 @@ func runServer() error {
 			Reload:        reload,
 			RunScript:     router.RunScript,
 			AI:            assistant,
+			Home:          homeCtl,
+			Rooms:         roomReader,
+			Modes:         modeManager,
 		}, apiToken)
 		if err := apiServer.Start(apiListen); err != nil {
 			logger.Error("Control API disabled: %v", err)
@@ -407,5 +439,28 @@ func newAIProvider() ai.Provider {
 	default:
 		logger.Warn("AI disabled: unknown provider %q", aiProvider)
 		return nil
+	}
+}
+
+// runLink executes a link found in an event directory: a mode switches the
+// mode, a scene is applied, a script is run. Links fired by device events
+// (buttons, remotes) act for a person and override the manual priority.
+func runLink(h *home.Home, mm *modes.Manager, router *events.Router, ev *types.Event, link, target string) {
+	origin := home.Origin{EventID: ev.ID, Script: "link:" + link, Human: ev.Source == "device"}
+	var err error
+	if name, ok := mm.ModeOf(target); ok {
+		err = h.SetMode(origin, name)
+	} else if a, ok := modes.Classify(configPath, target); ok && a.Scene != "" {
+		err = h.ApplyScene(origin, a.Scene)
+	} else if ok && a.Script != "" {
+		copyEv := *ev
+		copyEv.CauseID = ev.ID
+		err = router.RunScript(a.Script, &copyEv)
+	} else {
+		logger.Warn("Link %s: target is not a scene, mode or script", link)
+		return
+	}
+	if err != nil {
+		logger.Error("Link %s: %v", link, err)
 	}
 }

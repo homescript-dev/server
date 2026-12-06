@@ -3,4 +3,4 @@ package version
 
 // Version is the release version. Override at build time with
 // -ldflags "-X homescript-server/internal/version.Version=..."
-var Version = "0.3.0"
+var Version = "0.4.0"

@@ -17,6 +17,10 @@ Event-driven automation server for MQTT-speaking devices with Lua scripting.
 - **TUI console** (`homescript-server console`) for devices, timers, events and logs
 - **"Why did this happen?"** — causal tracing from a device change back to the script, timer and event behind it
 - **AI automations** — describe an automation in words, get a validated Lua script (Claude API or a local model)
+- **Automations without code** — a link in an event directory applies a scene, switches a mode or runs a script
+- **Modes** (night, away, ...) — directories with their own automations and enter actions
+- **Rooms** — device groups as directories, nested by links
+- **Manual priority** — after a person changes a device by hand, automations leave it alone for a while
 
 ## Quick Start
 
@@ -191,6 +195,96 @@ config/events/
 
 **Note**: Timers created with `timer.after()`, `timer.at()`, or `timer.every()` use callback functions and don't require files.
 
+**Disabling a script**: rename it to `name.lua.off` or `.name.lua`.
+
+### Links: automations without code
+
+A link in an event directory is an action. It points to a scene (applies it),
+a mode directory (switches to it) or a script (runs it):
+
+```bash
+cd config/events/device/remote/action
+ln -s ../../../../scenes/evening.yaml single   # action "single" -> scene
+ln -s ../../../../modes/night double           # action "double" -> mode
+```
+
+For device events the link fires when its name equals the new value
+(`single`, `true`, `ON`, ...); a link named `any` fires on every change. In
+other event directories (time, mqtt, state, mode) every link fires.
+
+Instead of a symlink you can use a **link file**: a small file without an
+extension holding one relative path (this is also what git creates for
+symlinks on Windows with `core.symlinks=false`):
+
+```bash
+echo '../../../../scenes/evening.yaml' > single
+```
+
+Rules: the path must be relative, `\` is accepted as a separator, the target
+must exist and stay inside `config/` (checked with symlinks resolved).
+Windows junctions and `.lnk` shortcuts are not supported.
+
+### Modes
+
+```
+config/modes/
+├── current -> night         # active mode: symlink, or a file containing "night"
+├── night/
+│   ├── enter/               # run in name order when the mode is entered
+│   │   ├── 10-dim -> ../../../scenes/evening.yaml
+│   │   └── 20-notify.lua
+│   └── events/              # same layout as config/events, active only in this mode
+│       └── device/motion/occupancy/hall.lua
+└── away/
+```
+
+Scripts in `modes/<current>/events/` run in addition to `config/events/`.
+Switch with `mode.set("night")` in Lua, a link to `modes/night`, the console
+(Control tab) or `POST /api/mode?name=night`; `ln -sfn night modes/current` by
+hand works too (enter actions don't run then). Entering a mode also routes a
+`mode` event: `events/mode/<name>/*.lua` (`event.data.previous`). When a person
+switches the mode, the enter actions apply even to devices under manual
+priority. `modes/current` changes at runtime; add it to `.gitignore` if the
+config is in git.
+
+### Rooms
+
+```
+config/rooms/
+├── kitchen/
+│   ├── ceiling_light        # empty file named after a device id
+│   └── kettle_plug
+└── downstairs/
+    ├── kitchen -> ../kitchen    # link (or link file) to a room: nested group
+    └── hall_light
+```
+
+```lua
+room.off("downstairs")                         -- -> sent, skipped
+room.set("kitchen", {brightness = 120})
+for _, id in ipairs(room.devices("kitchen")) do ... end
+```
+
+### Manual priority
+
+When a controllable device changes and no command from an automation
+explains it (a wall switch, the vendor app), the server treats it as a manual
+change: for `--manual-override` (default 30m, `0` disables) commands from
+scripts, scenes applied by scripts and `room.*` skip that device. Commands
+from the console and from links fired by buttons count as a person and are
+always sent. Per device in `devices.yaml`: `manual_override: 2h` or `off`.
+
+```lua
+local ok, err = device.set("lamp", {state = "OFF"})   -- false, "manual override until 21:30"
+device.set("valve", {state = "OFF"}, {force = true}) -- safety: ignore manual priority
+if event.manual then ... end                          -- this change was made by a person
+local active, until_unix = device.manual("lamp")
+device.release("lamp")
+```
+
+Skipped commands are kept in the trace with the reason. In the console the
+device shows `✋ until 21:30`; `u` releases it.
+
 ### Example: Turn on light when switch is pressed
 
 `config/events/device/living_room_switch/action/on_change.lua`:
@@ -219,8 +313,9 @@ end
 local state = device.get("device_id")
 -- Returns: {state = "ON", brightness = 200, ...}
 
--- Set device attributes
+-- Set device attributes (returns true, or false and a reason; see Manual priority)
 device.set("device_id", {state = "ON", brightness = 200})
+device.set("device_id", {state = "OFF"}, {force = true})
 
 -- Call device action
 device.call("device_id", "toggle", {})
@@ -640,8 +735,9 @@ MQTT subscriptions are updated accordingly. A broken file keeps the previous ver
 docker exec -it homescript-server ./homescript-server console
 ```
 Tabs: devices (Enter for details with per-attribute trend and stats, `w` why, `t` toggles),
-timers (`d` cancels), events (live, with previous → new values, Enter traces), logs and scenes
-(Enter applies). `a` asks the AI for an automation, `/` filters, `r` reloads
+timers (`d` cancels), events (live, with previous → new values, Enter traces), logs and
+control: modes (Enter switches), scenes (Enter applies) and rooms (`o`/`f` on/off). `u` on a
+device resumes automations after a manual change. `a` asks the AI for an automation, `/` filters, `r` reloads
 configuration, `q` quits.
 
 ### Tracing: why did this happen?

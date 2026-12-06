@@ -159,6 +159,28 @@ func (c *Client) Explain(eventID uint64) (string, error) {
 	return out.Text, err
 }
 
+func (c *Client) Rooms() (out []Room, err error) {
+	err = c.do("GET", "/api/rooms", nil, nil, &out)
+	return
+}
+
+func (c *Client) RoomSet(name string, attrs map[string]interface{}) error {
+	return c.do("POST", "/api/rooms/set", url.Values{"name": {name}}, attrs, nil)
+}
+
+func (c *Client) Modes() (out Modes, err error) {
+	err = c.do("GET", "/api/modes", nil, nil, &out)
+	return
+}
+
+func (c *Client) SetMode(name string) error {
+	return c.do("POST", "/api/mode", url.Values{"name": {name}}, nil, nil)
+}
+
+func (c *Client) Release(id string) error {
+	return c.do("POST", "/api/device/release", url.Values{"id": {id}}, nil, nil)
+}
+
 func (c *Client) Logs(since uint64) (out []logger.Entry, err error) {
 	err = c.do("GET", "/api/logs", url.Values{"since": {fmt.Sprint(since)}}, nil, &out)
 	return

@@ -18,7 +18,10 @@ import (
 	"homescript-server/internal/ai"
 	"homescript-server/internal/events"
 	"homescript-server/internal/history"
+	"homescript-server/internal/home"
 	"homescript-server/internal/logger"
+	"homescript-server/internal/modes"
+	"homescript-server/internal/rooms"
 	"homescript-server/internal/scenes"
 	"homescript-server/internal/scheduler"
 	"homescript-server/internal/types"
@@ -44,6 +47,15 @@ type Deps struct {
 	Reload        func() error
 	RunScript     func(script string, event *types.Event) error
 	AI            *ai.Assistant // optional
+	Home          *home.Home
+	Rooms         *rooms.Rooms
+	Modes         *modes.Manager
+}
+
+// Manual is implemented by devices.Manager.
+type Manual interface {
+	ManualUntil(id string) (time.Time, bool)
+	ReleaseManual(id string)
 }
 
 // Status is the server summary.
@@ -56,14 +68,28 @@ type Status struct {
 	Timers        int       `json:"timers"`
 	Scenes        int       `json:"scenes"`
 	AI            string    `json:"ai,omitempty"` // provider:model, empty if disabled
+	Mode          string    `json:"mode,omitempty"`
+}
+
+// Room is a device group.
+type Room struct {
+	Name    string   `json:"name"`
+	Devices []string `json:"devices"`
+}
+
+// Modes lists modes.
+type Modes struct {
+	Current string   `json:"current"`
+	Modes   []string `json:"modes"`
 }
 
 // Device is a device with its current state.
 type Device struct {
-	ID    string                 `json:"id"`
-	Name  string                 `json:"name"`
-	Type  string                 `json:"type"`
-	State map[string]interface{} `json:"state"`
+	ID          string                 `json:"id"`
+	Name        string                 `json:"name"`
+	Type        string                 `json:"type"`
+	State       map[string]interface{} `json:"state"`
+	ManualUntil *time.Time             `json:"manual_until,omitempty"`
 }
 
 // DeviceDetail adds dynamics of numeric attributes.
@@ -97,6 +123,11 @@ func New(deps Deps, token string) *Server {
 	mux.HandleFunc("GET /api/why", s.why)
 	mux.HandleFunc("GET /api/logs", s.logs)
 	mux.HandleFunc("POST /api/reload", s.reload)
+	mux.HandleFunc("GET /api/rooms", s.rooms)
+	mux.HandleFunc("POST /api/rooms/set", s.roomSet)
+	mux.HandleFunc("GET /api/modes", s.modes)
+	mux.HandleFunc("POST /api/mode", s.setMode)
+	mux.HandleFunc("POST /api/device/release", s.release)
 	mux.HandleFunc("POST /api/run", s.run)
 	mux.HandleFunc("POST /api/ai/generate", s.aiGenerate)
 	mux.HandleFunc("POST /api/ai/apply", s.aiApply)
@@ -176,6 +207,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		st.Scenes = len(s.deps.Scenes.List())
 	}
 	st.AI = s.deps.AI.Model()
+	if s.deps.Modes != nil {
+		st.Mode = s.deps.Modes.Current()
+	}
 	writeJSON(w, st)
 }
 
@@ -184,7 +218,13 @@ func (s *Server) deviceWithState(d *types.Device) Device {
 	if state == nil {
 		state = map[string]interface{}{}
 	}
-	return Device{ID: d.ID, Name: d.Name, Type: d.Type, State: state}
+	dev := Device{ID: d.ID, Name: d.Name, Type: d.Type, State: state}
+	if m, ok := s.deps.Devices.(Manual); ok {
+		if until, active := m.ManualUntil(d.ID); active {
+			dev.ManualUntil = &until
+		}
+	}
+	return dev
 }
 
 func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
@@ -230,8 +270,10 @@ func (s *Server) setDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.URL.Query().Get("id")
-	s.deps.Journal.RecordCommand(0, "console", "", id, attrs)
-	if err := s.deps.Devices.Set(id, attrs); err != nil {
+	if s.unavailable(w, s.deps.Home == nil) {
+		return
+	}
+	if err := s.deps.Home.Set(home.Origin{Script: "console", Human: true}, id, attrs); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -272,12 +314,10 @@ func (s *Server) scenes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyScene(w http.ResponseWriter, r *http.Request) {
-	name := r.URL.Query().Get("name")
-	set := func(id string, attrs map[string]interface{}) error {
-		s.deps.Journal.RecordCommand(0, "console: scene "+name, "", id, attrs)
-		return s.deps.Devices.Set(id, attrs)
+	if s.unavailable(w, s.deps.Home == nil) {
+		return
 	}
-	if err := s.deps.Scenes.Apply(name, set); err != nil {
+	if err := s.deps.Home.ApplyScene(home.Origin{Script: "console", Human: true}, r.URL.Query().Get("name")); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -385,4 +425,66 @@ func (s *Server) aiExplain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]string{"text": text})
+}
+
+func (s *Server) rooms(w http.ResponseWriter, r *http.Request) {
+	out := make([]Room, 0)
+	if s.unavailable(w, s.deps.Rooms == nil) {
+		return
+	}
+	for _, name := range s.deps.Rooms.List() {
+		ids, _ := s.deps.Rooms.Devices(name)
+		out = append(out, Room{Name: name, Devices: ids})
+	}
+	writeJSON(w, out)
+}
+
+// roomSet: POST /api/rooms/set?name=kitchen with a JSON body of attributes.
+func (s *Server) roomSet(w http.ResponseWriter, r *http.Request) {
+	var attrs map[string]interface{}
+	if err := json.NewDecoder(r.Body).Decode(&attrs); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if s.unavailable(w, s.deps.Home == nil) {
+		return
+	}
+	sent, _, err := s.deps.Home.RoomSet(home.Origin{Script: "console", Human: true}, r.URL.Query().Get("name"), attrs)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, map[string]int{"sent": sent})
+}
+
+func (s *Server) modes(w http.ResponseWriter, r *http.Request) {
+	if s.unavailable(w, s.deps.Modes == nil) {
+		return
+	}
+	writeJSON(w, Modes{Current: s.deps.Modes.Current(), Modes: s.deps.Modes.List()})
+}
+
+func (s *Server) setMode(w http.ResponseWriter, r *http.Request) {
+	if s.unavailable(w, s.deps.Home == nil) {
+		return
+	}
+	if err := s.deps.Home.SetMode(home.Origin{Script: "console", Human: true}, r.URL.Query().Get("name")); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (s *Server) release(w http.ResponseWriter, r *http.Request) {
+	if m, ok := s.deps.Devices.(Manual); ok {
+		m.ReleaseManual(r.URL.Query().Get("id"))
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (s *Server) unavailable(w http.ResponseWriter, missing bool) bool {
+	if missing {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("not available"))
+	}
+	return missing
 }
