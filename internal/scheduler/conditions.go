@@ -3,7 +3,6 @@ package scheduler
 import (
 	"fmt"
 	"sort"
-	"strings"
 
 	"homescript-server/internal/history"
 )
@@ -83,15 +82,4 @@ func (c condition) match(v interface{}) bool {
 	return false
 }
 
-// looseEqual compares numbers numerically and everything else as
-// case-insensitive text ("ON" == "on", true == "true").
-func looseEqual(a, b interface{}) bool {
-	if _, isStr := a.(string); !isStr {
-		if x, ok := history.Numeric(a); ok {
-			if y, ok := history.Numeric(b); ok {
-				return x == y
-			}
-		}
-	}
-	return strings.EqualFold(fmt.Sprint(a), fmt.Sprint(b))
-}
+func looseEqual(a, b interface{}) bool { return history.LooseEqual(a, b) }

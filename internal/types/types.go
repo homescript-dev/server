@@ -40,6 +40,15 @@ type Event struct {
 	// whether it changed (false when the device re-sent the same value).
 	Previous interface{}
 	Changed  bool
+
+	// Tracing: ID is assigned when the event is journaled. For a device
+	// state change that followed a command sent by the server, CauseID is
+	// the event whose handling sent it, CauseCommand the command and
+	// CauseScript the script (or "console", "scene:<name>").
+	ID           uint64
+	CauseID      uint64
+	CauseCommand uint64
+	CauseScript  string
 }
 
 // Zigbee2MQTTDevice represents a device from Zigbee2MQTT

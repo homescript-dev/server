@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"homescript-server/internal/ai"
 	"homescript-server/internal/api"
 	"homescript-server/internal/config"
 	"homescript-server/internal/devices"
@@ -21,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -39,6 +41,12 @@ var (
 	longitude  = 0.0
 	apiListen  = "127.0.0.1:7878"
 	apiToken   = ""
+
+	aiProvider = "claude"
+	aiModel    = ""
+	aiURL      = "http://localhost:11434/v1"
+	aiKey      = ""
+	aiLanguage = "English"
 )
 
 func main() {
@@ -68,6 +76,12 @@ func main() {
 
 	rootCmd.PersistentFlags().StringVar(&apiListen, "api", apiListen, "Control API address for the console (empty disables)")
 	rootCmd.PersistentFlags().StringVar(&apiToken, "api-token", os.Getenv("HOMESCRIPT_API_TOKEN"), "Control API bearer token (env HOMESCRIPT_API_TOKEN)")
+
+	rootCmd.PersistentFlags().StringVar(&aiProvider, "ai-provider", aiProvider, "AI for automations and explanations: claude, local (OpenAI-compatible: Ollama, llama.cpp, LM Studio), none")
+	rootCmd.PersistentFlags().StringVar(&aiModel, "ai-model", aiModel, "AI model (default claude-opus-5-5 for claude; required for local)")
+	rootCmd.PersistentFlags().StringVar(&aiURL, "ai-url", aiURL, "Base URL of the local OpenAI-compatible server")
+	rootCmd.PersistentFlags().StringVar(&aiKey, "ai-key", os.Getenv("HOMESCRIPT_AI_KEY"), "API key for the AI provider (env HOMESCRIPT_AI_KEY; claude also uses ANTHROPIC_API_KEY or `ant auth login`)")
+	rootCmd.PersistentFlags().StringVar(&aiLanguage, "ai-language", aiLanguage, "Language of AI explanations")
 
 	rootCmd.AddCommand(runCmd())
 	rootCmd.AddCommand(discoverCmd())
@@ -239,6 +253,7 @@ func runServer() error {
 
 	// Initialize event router with worker pool
 	router := events.New(configPath, pool)
+	exec.SetRecorder(router.Journal())
 	logger.Debug("Event router initialized")
 
 	// Auto-detect location if coordinates not specified
@@ -305,6 +320,11 @@ func runServer() error {
 	}()
 	defer func() { close(stopWatch); <-watchDone }()
 
+	assistant := ai.New(newAIProvider(), configPath, deviceManager, sceneManager, aiLanguage)
+	if assistant.Enabled() {
+		logger.Info("AI assistant: %s", assistant.Model())
+	}
+
 	// Control API for the console.
 	if apiListen != "" {
 		apiServer := api.New(api.Deps{
@@ -317,6 +337,7 @@ func runServer() error {
 			Journal:       router.Journal(),
 			Reload:        reload,
 			RunScript:     router.RunScript,
+			AI:            assistant,
 		}, apiToken)
 		if err := apiServer.Start(apiListen); err != nil {
 			logger.Error("Control API disabled: %v", err)
@@ -368,4 +389,23 @@ func reloadConfig(devicesPath, haPath string, dm *devices.Manager, sm *scenes.Ma
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// newAIProvider builds the configured AI provider (nil when disabled).
+func newAIProvider() ai.Provider {
+	switch strings.ToLower(aiProvider) {
+	case "claude", "anthropic":
+		return ai.NewClaude(aiModel, aiKey)
+	case "local", "openai", "ollama":
+		if aiModel == "" {
+			logger.Warn("AI disabled: --ai-model is required for the local provider")
+			return nil
+		}
+		return ai.NewLocal(aiURL, aiModel, aiKey)
+	case "", "none", "off":
+		return nil
+	default:
+		logger.Warn("AI disabled: unknown provider %q", aiProvider)
+		return nil
+	}
 }

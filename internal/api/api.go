@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"time"
 
+	"homescript-server/internal/ai"
 	"homescript-server/internal/events"
 	"homescript-server/internal/history"
 	"homescript-server/internal/logger"
@@ -42,6 +43,7 @@ type Deps struct {
 	Journal       *events.Journal
 	Reload        func() error
 	RunScript     func(script string, event *types.Event) error
+	AI            *ai.Assistant // optional
 }
 
 // Status is the server summary.
@@ -53,6 +55,7 @@ type Status struct {
 	Devices       int       `json:"devices"`
 	Timers        int       `json:"timers"`
 	Scenes        int       `json:"scenes"`
+	AI            string    `json:"ai,omitempty"` // provider:model, empty if disabled
 }
 
 // Device is a device with its current state.
@@ -90,9 +93,15 @@ func New(deps Deps, token string) *Server {
 	mux.HandleFunc("GET /api/scenes", s.scenes)
 	mux.HandleFunc("POST /api/scenes/apply", s.applyScene)
 	mux.HandleFunc("GET /api/events", s.events)
+	mux.HandleFunc("GET /api/trace", s.trace)
+	mux.HandleFunc("GET /api/why", s.why)
 	mux.HandleFunc("GET /api/logs", s.logs)
 	mux.HandleFunc("POST /api/reload", s.reload)
 	mux.HandleFunc("POST /api/run", s.run)
+	mux.HandleFunc("POST /api/ai/generate", s.aiGenerate)
+	mux.HandleFunc("POST /api/ai/apply", s.aiApply)
+	mux.HandleFunc("GET /api/ai/proposals", s.aiProposals)
+	mux.HandleFunc("POST /api/ai/explain", s.aiExplain)
 	s.srv = &http.Server{Handler: s.auth(mux), ReadHeaderTimeout: 5 * time.Second}
 	return s
 }
@@ -166,6 +175,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Scenes != nil {
 		st.Scenes = len(s.deps.Scenes.List())
 	}
+	st.AI = s.deps.AI.Model()
 	writeJSON(w, st)
 }
 
@@ -219,7 +229,9 @@ func (s *Server) setDevice(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.deps.Devices.Set(r.URL.Query().Get("id"), attrs); err != nil {
+	id := r.URL.Query().Get("id")
+	s.deps.Journal.RecordCommand(0, "console", "", id, attrs)
+	if err := s.deps.Devices.Set(id, attrs); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -260,7 +272,12 @@ func (s *Server) scenes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyScene(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Scenes.Apply(r.URL.Query().Get("name"), s.deps.Devices.Set); err != nil {
+	name := r.URL.Query().Get("name")
+	set := func(id string, attrs map[string]interface{}) error {
+		s.deps.Journal.RecordCommand(0, "console: scene "+name, "", id, attrs)
+		return s.deps.Devices.Set(id, attrs)
+	}
+	if err := s.deps.Scenes.Apply(name, set); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -269,6 +286,27 @@ func (s *Server) applyScene(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.deps.Journal.Since(queryUint(r, "since"), 500))
+}
+
+func (s *Server) trace(w http.ResponseWriter, r *http.Request) {
+	tr, ok := s.deps.Journal.Trace(queryUint(r, "id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, errors.New("event is no longer in the journal"))
+		return
+	}
+	writeJSON(w, tr)
+}
+
+// why traces the latest change of a device (optionally of one attribute).
+func (s *Server) why(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	e, ok := s.deps.Journal.LastChange(q.Get("device"), q.Get("attr"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, errors.New("no recorded changes for this device"))
+		return
+	}
+	tr, _ := s.deps.Journal.Trace(e.Seq)
+	writeJSON(w, tr)
 }
 
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
@@ -296,4 +334,55 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func aiStatus(err error) int {
+	if errors.Is(err, ai.ErrDisabled) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadGateway
+}
+
+func (s *Server) aiGenerate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	p, err := s.deps.AI.Generate(r.Context(), req.Prompt)
+	if err != nil {
+		writeErr(w, aiStatus(err), err)
+		return
+	}
+	writeJSON(w, p)
+}
+
+func (s *Server) aiApply(w http.ResponseWriter, r *http.Request) {
+	written, err := s.deps.AI.Apply(r.URL.Query().Get("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	logger.Info("AI automation applied: %v", written)
+	writeJSON(w, map[string]interface{}{"written": written})
+}
+
+func (s *Server) aiProposals(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.deps.AI.Proposals())
+}
+
+func (s *Server) aiExplain(w http.ResponseWriter, r *http.Request) {
+	tr, ok := s.deps.Journal.Trace(queryUint(r, "id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, errors.New("event is no longer in the journal"))
+		return
+	}
+	text, err := s.deps.AI.Explain(r.Context(), tr)
+	if err != nil {
+		writeErr(w, aiStatus(err), err)
+		return
+	}
+	writeJSON(w, map[string]string{"text": text})
 }
