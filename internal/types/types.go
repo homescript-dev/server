@@ -35,6 +35,11 @@ type Event struct {
 	Topic     string                 // MQTT topic (if applicable)
 	Data      map[string]interface{} // event payload
 	Timestamp time.Time
+
+	// Device state events: value of Attribute before this message and
+	// whether it changed (false when the device re-sent the same value).
+	Previous interface{}
+	Changed  bool
 }
 
 // Zigbee2MQTTDevice represents a device from Zigbee2MQTT
@@ -173,4 +178,18 @@ type FrigateCameraStats struct {
 	DetectionFPS float64 `json:"detection_fps"`
 	ProcessFPS   float64 `json:"process_fps"`
 	SkippedFPS   float64 `json:"skipped_fps"`
+}
+
+// TimerSpec describes a persistent timer: exactly one of After, At, Daily
+// or Every must be set. Persistent timers run a script file instead of a
+// Lua closure, so they survive restarts.
+type TimerSpec struct {
+	ID      string
+	Script  string // path relative to the config directory
+	Data    map[string]interface{}
+	After   time.Duration // once, after a delay
+	At      string        // once, at the next HH:MM
+	Daily   string        // every day at HH:MM
+	Every   time.Duration // recurring interval
+	CatchUp bool          // run once on start if the time passed while stopped
 }

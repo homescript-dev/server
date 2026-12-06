@@ -3,6 +3,7 @@ package devices
 import (
 	"encoding/json"
 	"fmt"
+	"homescript-server/internal/history"
 	"homescript-server/internal/logger"
 	"homescript-server/internal/types"
 	"sync"
@@ -17,7 +18,11 @@ type Manager struct {
 	devices   map[string]*types.Device
 	states    map[string]map[string]interface{}
 	haManager *HADeviceManager
+	history   *history.Store
 	mu        sync.RWMutex
+
+	listenersMu sync.RWMutex
+	listeners   []func(id string, state map[string]interface{})
 }
 
 // New creates a new device manager
@@ -27,6 +32,7 @@ func New(client mqtt.Client, devices []*types.Device) *Manager {
 		devices:   make(map[string]*types.Device),
 		states:    make(map[string]map[string]interface{}),
 		haManager: NewHADeviceManager(client),
+		history:   history.New(24*time.Hour, 5000),
 	}
 
 	for _, dev := range devices {
@@ -154,22 +160,85 @@ func (m *Manager) Set(id string, attrs map[string]interface{}) error {
 	return nil
 }
 
-// UpdateState updates the cached state of a device
-func (m *Manager) UpdateState(id string, state map[string]interface{}) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// History returns the numeric attribute history store.
+func (m *Manager) History() *history.Store {
+	return m.history
+}
 
+// OnStateChange registers a listener called after every state update with
+// a copy of the device's full state. Listeners must not block.
+func (m *Manager) OnStateChange(fn func(id string, state map[string]interface{})) {
+	m.listenersMu.Lock()
+	defer m.listenersMu.Unlock()
+	m.listeners = append(m.listeners, fn)
+}
+
+// UpdateState merges state into the cached state of a device and returns
+// the previous values of the updated attributes (missing ones are absent).
+func (m *Manager) UpdateState(id string, state map[string]interface{}) map[string]interface{} {
+	now := time.Now()
+	m.mu.Lock()
 	if _, ok := m.devices[id]; !ok {
-		return
+		m.mu.Unlock()
+		return nil
 	}
 
 	if m.states[id] == nil {
 		m.states[id] = make(map[string]interface{})
 	}
 
+	previous := make(map[string]interface{}, len(state))
 	for k, v := range state {
+		if old, ok := m.states[id][k]; ok {
+			previous[k] = old
+		}
 		m.states[id][k] = v
+		m.history.Record(id, k, v, now)
 	}
+
+	full := make(map[string]interface{}, len(m.states[id]))
+	for k, v := range m.states[id] {
+		full[k] = v
+	}
+	m.mu.Unlock()
+
+	m.listenersMu.RLock()
+	listeners := m.listeners
+	m.listenersMu.RUnlock()
+	for _, fn := range listeners {
+		fn(id, full)
+	}
+
+	return previous
+}
+
+// Reload replaces the device list (e.g. after devices.yaml changed).
+// Cached state is kept for devices that still exist.
+func (m *Manager) Reload(devices []*types.Device) (added, removed int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	newDevices := make(map[string]*types.Device, len(devices))
+	newStates := make(map[string]map[string]interface{}, len(devices))
+	for _, dev := range devices {
+		newDevices[dev.ID] = dev
+		if st, ok := m.states[dev.ID]; ok {
+			newStates[dev.ID] = st
+		} else {
+			newStates[dev.ID] = make(map[string]interface{})
+			added++
+		}
+	}
+	for id := range m.devices {
+		if _, ok := newDevices[id]; !ok {
+			removed++
+			m.history.Forget(id)
+		}
+	}
+
+	m.devices = newDevices
+	m.states = newStates
+	return added, removed
 }
 
 // GetDevice retrieves device configuration

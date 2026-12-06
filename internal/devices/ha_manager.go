@@ -42,6 +42,16 @@ func (h *HADeviceManager) RegisterDevice(deviceID string, config *types.HomeAssi
 	logger.Debug("Registered HA device config for %s", deviceID)
 }
 
+// ReplaceAll replaces all registered HA configs (config reload).
+func (h *HADeviceManager) ReplaceAll(configs map[string]*types.HomeAssistantDiscovery) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.configs = make(map[string]*types.HomeAssistantDiscovery, len(configs))
+	for id, cfg := range configs {
+		h.configs[id] = cfg
+	}
+}
+
 // IsHADevice checks if a device is an HA device
 func (h *HADeviceManager) IsHADevice(deviceID string) bool {
 	h.mu.RLock()

@@ -9,7 +9,9 @@ import (
 	"homescript-server/internal/types"
 	"io"
 	"log"
+	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -21,6 +23,9 @@ type Client struct {
 	router        *events.Router
 	deviceManager *devices.Manager
 	brokerURL     string
+
+	subMu      sync.Mutex
+	subscribed map[string]bool // device state topics currently subscribed
 }
 
 // Config holds MQTT connection configuration
@@ -59,7 +64,8 @@ func New(cfg Config) *Client {
 	}
 
 	mqttClient := &Client{
-		brokerURL: brokerURL,
+		brokerURL:  brokerURL,
+		subscribed: make(map[string]bool),
 	}
 
 	opts := mqtt.NewClientOptions()
@@ -141,26 +147,45 @@ func waitToken(token mqtt.Token) error {
 	return token.Error()
 }
 
-// SubscribeToDevices subscribes to state topics for all devices
+// SubscribeToDevices (re)subscribes to the state topics of all devices
+// and unsubscribes topics of devices that no longer exist. Safe to call
+// again after the device list was reloaded.
 func (c *Client) SubscribeToDevices() error {
-	devices := c.deviceManager.ListDevices()
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
 
-	failed := 0
-	for _, dev := range devices {
-		topic := dev.MQTT.StateTopic
-
+	desired := make(map[string]*types.Device)
+	for _, dev := range c.deviceManager.ListDevices() {
 		// Skip devices without state_topic (some HA devices may not have it)
-		if topic == "" {
+		if dev.MQTT.StateTopic == "" {
 			logger.Debug("Skipping device %s: no state_topic configured", dev.ID)
 			continue
 		}
+		desired[dev.MQTT.StateTopic] = dev
+	}
 
+	for topic := range c.subscribed {
+		if _, ok := desired[topic]; ok {
+			continue
+		}
+		if err := waitToken(c.client.Unsubscribe(topic)); err != nil {
+			logger.Warn("Failed to unsubscribe from %s: %v", topic, err)
+			continue
+		}
+		delete(c.subscribed, topic)
+		logger.Debug("Unsubscribed from removed device topic %s", topic)
+	}
+
+	failed := 0
+	for topic, dev := range desired {
+		// Subscribing again replaces the handler, so it always points at the
+		// current device definition.
 		if err := waitToken(c.client.Subscribe(topic, 0, c.makeDeviceHandler(dev))); err != nil {
 			logger.Warn("Failed to subscribe to %s: %v", topic, err)
 			failed++
 			continue
 		}
-
+		c.subscribed[topic] = true
 		logger.Debug("Subscribed to device: %s (%s)", dev.ID, topic)
 	}
 
@@ -168,6 +193,11 @@ func (c *Client) SubscribeToDevices() error {
 		return fmt.Errorf("failed to subscribe to %d device topic(s)", failed)
 	}
 	return nil
+}
+
+// IsConnected reports whether the broker connection is up.
+func (c *Client) IsConnected() bool {
+	return c.client.IsConnectionOpen()
 }
 
 func (c *Client) makeDeviceHandler(dev *types.Device) mqtt.MessageHandler {
@@ -226,8 +256,9 @@ func (c *Client) makeDeviceHandler(dev *types.Device) mqtt.MessageHandler {
 		}
 
 		// Update device state if device manager is available
+		var previous map[string]interface{}
 		if c.deviceManager != nil {
-			c.deviceManager.UpdateState(dev.ID, state)
+			previous = c.deviceManager.UpdateState(dev.ID, state)
 		}
 
 		// Route events only if router is available
@@ -242,6 +273,7 @@ func (c *Client) makeDeviceHandler(dev *types.Device) mqtt.MessageHandler {
 				continue
 			}
 
+			prev, hadPrev := previous[attr]
 			event := &types.Event{
 				Source:    "device",
 				Type:      "state_change",
@@ -252,6 +284,8 @@ func (c *Client) makeDeviceHandler(dev *types.Device) mqtt.MessageHandler {
 					attr: value,
 				},
 				Timestamp: time.Now(),
+				Previous:  prev,
+				Changed:   !hadPrev || !reflect.DeepEqual(prev, value),
 			}
 
 			// Copy all state data to event

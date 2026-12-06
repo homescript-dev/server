@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"homescript-server/internal/logger"
+	"homescript-server/internal/scenes"
 	"homescript-server/internal/storage"
 	"homescript-server/internal/types"
 	"math"
@@ -53,6 +54,18 @@ type Executor struct {
 	httpClient    *http.Client
 	stateTrackers map[*lua.LState]*luaStateTracker
 	trackersMutex sync.Mutex
+
+	scenes *scenes.Manager
+
+	throttleMu sync.Mutex
+	throttle   map[string]time.Time // key -> time until which calls are throttled
+
+	hysteresisMu sync.Mutex // serializes read-modify-write of hysteresis state
+}
+
+// SetScenes enables the scene API. Must be called before any script runs.
+func (e *Executor) SetScenes(m *scenes.Manager) {
+	e.scenes = m
 }
 
 // DeviceManager interface for device operations
@@ -74,6 +87,7 @@ func New(store *storage.Storage, dm DeviceManager, configPath string) *Executor 
 		// (the Lua timeout is not checked while inside a Go function).
 		httpClient:    &http.Client{Timeout: timeout},
 		stateTrackers: make(map[*lua.LState]*luaStateTracker),
+		throttle:      make(map[string]time.Time),
 	}
 }
 
@@ -304,6 +318,10 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string
 	if event.Topic != "" {
 		eventTable.RawSetString("topic", lua.LString(event.Topic))
 	}
+	if event.Source == "device" {
+		eventTable.RawSetString("previous", e.toLuaValue(L, event.Previous))
+		eventTable.RawSetString("changed", lua.LBool(event.Changed))
+	}
 
 	// Event data - convert all values properly
 	dataTable := L.NewTable()
@@ -318,6 +336,7 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string
 	L.SetField(stateTable, "get", L.NewFunction(e.stateGet))
 	L.SetField(stateTable, "set", L.NewFunction(e.stateSet))
 	L.SetField(stateTable, "delete", L.NewFunction(e.stateDelete))
+	L.SetField(stateTable, "hysteresis", L.NewFunction(e.stateHysteresis))
 	L.SetGlobal("state", stateTable)
 
 	// Device API
@@ -327,6 +346,10 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string
 	L.SetField(deviceTable, "call", L.NewFunction(func(L *lua.LState) int {
 		return e.deviceCall(L, chain)
 	}))
+	L.SetField(deviceTable, "history", L.NewFunction(e.deviceHistory))
+	L.SetField(deviceTable, "stats", L.NewFunction(e.deviceStats))
+	L.SetField(deviceTable, "trend", L.NewFunction(e.deviceTrend))
+	L.SetField(deviceTable, "wait", L.NewFunction(e.deviceWait))
 	L.SetGlobal("device", deviceTable)
 
 	// Log functions
@@ -343,7 +366,17 @@ func (e *Executor) registerAPI(L *lua.LState, event *types.Event, chain []string
 	L.SetField(timerTable, "every", L.NewFunction(e.timerEvery))
 	L.SetField(timerTable, "cancel", L.NewFunction(e.timerCancel))
 	L.SetField(timerTable, "list", L.NewFunction(e.timerList))
+	L.SetField(timerTable, "schedule", L.NewFunction(e.timerSchedule))
+	L.SetField(timerTable, "debounce", L.NewFunction(e.timerDebounce))
+	L.SetField(timerTable, "throttle", L.NewFunction(e.timerThrottle))
 	L.SetGlobal("timer", timerTable)
+
+	// Scene API
+	sceneTable := L.NewTable()
+	L.SetField(sceneTable, "apply", L.NewFunction(e.sceneApply))
+	L.SetField(sceneTable, "list", L.NewFunction(e.sceneList))
+	L.SetField(sceneTable, "capture", L.NewFunction(e.sceneCapture))
+	L.SetGlobal("scene", sceneTable)
 
 	// UDP send function
 	udpTable := L.NewTable()

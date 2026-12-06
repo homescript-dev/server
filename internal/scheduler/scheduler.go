@@ -6,6 +6,7 @@ import (
 	"homescript-server/internal/events"
 	executorpkg "homescript-server/internal/executor"
 	"homescript-server/internal/logger"
+	"homescript-server/internal/storage"
 	"homescript-server/internal/types"
 	"os"
 	"path/filepath"
@@ -33,6 +34,32 @@ type Scheduler struct {
 	sunsetTime  time.Time
 	timers      map[string]*Timer
 	timersMutex sync.RWMutex
+
+	store     TimerStore                                            // persistent timers (optional)
+	runScript func(script string, event *types.Event) error         // runs a persistent timer's script
+	getState  func(deviceID string) (map[string]interface{}, error) // current device state for waiters
+}
+
+// TimerStore persists timers that must survive restarts.
+type TimerStore interface {
+	SaveTimer(rec storage.TimerRecord) error
+	DeleteTimer(id string) error
+	LoadTimers() ([]storage.TimerRecord, error)
+}
+
+// PersistentSpec describes a persistent timer (see types.TimerSpec).
+type PersistentSpec = types.TimerSpec
+
+// TimerInfo describes a timer for listing.
+type TimerInfo struct {
+	ID         string        `json:"id"`
+	Kind       string        `json:"kind"` // once, every, daily, wait
+	Next       time.Time     `json:"next"`
+	Interval   time.Duration `json:"interval,omitempty"`
+	Persistent bool          `json:"persistent"`
+	Script     string        `json:"script,omitempty"`
+	Device     string        `json:"device,omitempty"`
+	Running    bool          `json:"running"`
 }
 
 // timerExecutor is the part of the executor the scheduler needs.
@@ -50,6 +77,19 @@ type Timer struct {
 	Recurring   bool
 	Interval    time.Duration
 	running     bool // recurring callback in progress (guarded by timersMutex)
+
+	// Persistent timers run a script instead of a closure (State is nil).
+	Persistent bool
+	Script     string
+	Data       map[string]interface{}
+	Daily      string // HH:MM for daily persistent timers
+	CatchUp    bool
+
+	// Waiters (device.wait): OnMatch runs when the device state matches
+	// conds; Callback (optional) runs on timeout.
+	waitDevice string
+	waitConds  []condition
+	OnMatch    *lua.LFunction
 }
 
 // Config holds scheduler configuration
@@ -89,6 +129,18 @@ func New(router *events.Router, cfg Config) *Scheduler {
 	return s
 }
 
+// SetPersistence enables persistent timers. runScript queues a script
+// (path relative to the config directory). Must be called before Start.
+func (s *Scheduler) SetPersistence(store TimerStore, runScript func(script string, event *types.Event) error) {
+	s.store = store
+	s.runScript = runScript
+}
+
+// SetStateGetter provides current device state for device.wait.
+func (s *Scheduler) SetStateGetter(get func(deviceID string) (map[string]interface{}, error)) {
+	s.getState = get
+}
+
 // SetExecutor sets the executor reference for callback execution.
 // Must be called before Start.
 func (s *Scheduler) SetExecutor(exec interface{}) {
@@ -116,6 +168,7 @@ func hasLuaScripts(dir string) bool {
 
 // Start begins the scheduler
 func (s *Scheduler) Start() {
+	s.loadPersistent(time.Now())
 	s.wg.Add(1)
 	go s.run()
 	logger.Info("Scheduler started")
@@ -299,6 +352,11 @@ func (s *Scheduler) checkTimers(now time.Time) {
 			continue
 		}
 
+		if timer.Persistent {
+			s.firePersistent(timer, now)
+			continue
+		}
+
 		if timer.Recurring {
 			timer.TriggerTime = now.Add(timer.Interval)
 			if timer.running {
@@ -322,7 +380,9 @@ func (s *Scheduler) checkTimers(now time.Time) {
 func (s *Scheduler) executeTimerCallback(timer *Timer) {
 	defer s.callbackWG.Done()
 
-	if executor, ok := s.executor.(timerExecutor); ok && timer.Callback != nil {
+	if timer.Callback == nil {
+		// Waiter timeout without an on_timeout callback: nothing to run.
+	} else if executor, ok := s.executor.(timerExecutor); ok {
 		if err := executor.ExecuteCallback(timer.Callback, timer.State, timer.ID); err != nil {
 			if errors.Is(err, executorpkg.ErrStateClosed) {
 				logger.Debug("Timer %s skipped: %v", timer.ID, err)
@@ -363,6 +423,11 @@ func (s *Scheduler) addTimer(timer *Timer) {
 	if old, exists := s.timers[timer.ID]; exists {
 		logger.Debug("Timer %s replaced", timer.ID)
 		s.releaseTimerState(old)
+		if old.Persistent && !timer.Persistent && s.store != nil {
+			if err := s.store.DeleteTimer(old.ID); err != nil {
+				logger.Error("Failed to delete persistent timer %s: %v", old.ID, err)
+			}
+		}
 	}
 	s.timers[timer.ID] = timer
 }
@@ -412,6 +477,11 @@ func (s *Scheduler) RemoveTimer(id string) bool {
 		return false
 	}
 	delete(s.timers, id)
+	if timer.Persistent && s.store != nil {
+		if err := s.store.DeleteTimer(id); err != nil {
+			logger.Error("Failed to delete persistent timer %s: %v", id, err)
+		}
+	}
 	// Safe even when called from this timer's own callback: the executor
 	// closes the state only after the callback has finished.
 	s.releaseTimerState(timer)

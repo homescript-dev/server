@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -144,6 +145,50 @@ func (l *Logger) log(level Level, format string, v ...interface{}) {
 
 	message := fmt.Sprintf(format, v...)
 	logInstance.Print(prefix + message)
+	recent.add(now, levelName, message)
+}
+
+// Entry is a log line kept in memory for the console.
+type Entry struct {
+	Seq     uint64    `json:"seq"`
+	Time    time.Time `json:"time"`
+	Level   string    `json:"level"`
+	Message string    `json:"message"`
+}
+
+type ring struct {
+	mu      sync.Mutex
+	entries []Entry
+	next    uint64
+	size    int
+}
+
+var recent = &ring{size: 1000}
+
+func (r *ring) add(t time.Time, level, msg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.next++
+	r.entries = append(r.entries, Entry{Seq: r.next, Time: t, Level: level, Message: msg})
+	if len(r.entries) > r.size {
+		r.entries = append([]Entry(nil), r.entries[len(r.entries)-r.size:]...)
+	}
+}
+
+// Recent returns up to max log entries with Seq > since (oldest first).
+func Recent(since uint64, max int) []Entry {
+	recent.mu.Lock()
+	defer recent.mu.Unlock()
+	out := make([]Entry, 0)
+	for _, e := range recent.entries {
+		if e.Seq > since {
+			out = append(out, e)
+		}
+	}
+	if max > 0 && len(out) > max {
+		out = out[len(out)-max:]
+	}
+	return out
 }
 
 // Debug logs a debug message

@@ -1,6 +1,7 @@
 package events
 
 import (
+	"fmt"
 	"homescript-server/internal/executor"
 	"homescript-server/internal/logger"
 	"homescript-server/internal/types"
@@ -13,6 +14,7 @@ import (
 type Router struct {
 	basePath string
 	pool     *executor.Pool
+	journal  *Journal
 }
 
 // New creates a new event router
@@ -20,7 +22,32 @@ func New(basePath string, pool *executor.Pool) *Router {
 	return &Router{
 		basePath: basePath,
 		pool:     pool,
+		journal:  NewJournal(500),
 	}
+}
+
+// Journal returns the recent-events journal.
+func (r *Router) Journal() *Journal {
+	return r.journal
+}
+
+// RunScript queues a specific script (path under the config directory).
+func (r *Router) RunScript(relPath string, event *types.Event) error {
+	path, ok := safeDir(r.basePath, relPath)
+	if !ok {
+		return fmt.Errorf("script path outside config dir: %s", relPath)
+	}
+	if !strings.HasSuffix(path, ".lua") {
+		return fmt.Errorf("not a Lua script: %s", relPath)
+	}
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	r.journal.Add(event, 1)
+	if r.pool == nil {
+		return fmt.Errorf("no worker pool")
+	}
+	return r.pool.Submit(executor.Task{ScriptPath: path, Event: event})
 }
 
 // GetBasePath returns the base path for event scripts
@@ -31,6 +58,7 @@ func (r *Router) GetBasePath() string {
 // RouteEvent finds and executes scripts for the given event
 func (r *Router) RouteEvent(event *types.Event) {
 	scripts := r.findScripts(event)
+	r.journal.Add(event, len(scripts))
 
 	if len(scripts) == 0 {
 		// More detailed debug info for device events
@@ -46,10 +74,12 @@ func (r *Router) RouteEvent(event *types.Event) {
 	logger.Debug("Found %d script(s) for event: %s/%s", len(scripts), event.Source, event.Type)
 
 	for _, scriptPath := range scripts {
-		r.pool.Submit(executor.Task{
+		if err := r.pool.Submit(executor.Task{
 			ScriptPath: scriptPath,
 			Event:      event,
-		})
+		}); err != nil {
+			logger.Warn("Event %s/%s: %v", event.Source, event.Type, err)
+		}
 	}
 }
 

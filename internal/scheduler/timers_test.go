@@ -17,6 +17,7 @@ type testEnv struct {
 	store *storage.Storage
 	exec  *executor.Executor
 	sched *Scheduler
+	stop  func()
 }
 
 func newTestEnv(t *testing.T) *testEnv {
