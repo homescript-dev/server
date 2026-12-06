@@ -12,8 +12,10 @@ import (
 
 type luaDevices struct{ *fakeDevices }
 
-func (d luaDevices) Get(id string) (map[string]interface{}, error) { return map[string]interface{}{}, nil }
-func (d luaDevices) ReleaseManual(id string)                       { delete(d.manual, id) }
+func (d luaDevices) Get(id string) (map[string]interface{}, error) {
+	return map[string]interface{}{}, nil
+}
+func (d luaDevices) ReleaseManual(id string) { delete(d.manual, id) }
 
 func TestLuaHomeAPI(t *testing.T) {
 	h, dev, _, _ := setup(t)
