@@ -482,6 +482,7 @@ func (m *console) overlayKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch k.String() {
 	case "esc", "q", "n":
 		m.ov = nil
+		m.refreshDetail() // give the viewport back to the device view
 		return m, nil
 	case "x":
 		if ov.kind == "trace" && ov.traceID != 0 && m.busy == "" {
@@ -690,7 +691,12 @@ func timerDetails(t scheduler.TimerInfo) string {
 	return strings.Join(parts, " ")
 }
 
+// refreshDetail redraws the device detail view. The viewport is shared with
+// overlays, so it does nothing while an overlay or no detail view is shown.
 func (m *console) refreshDetail() {
+	if m.ov != nil || !m.detail {
+		return
+	}
 	d := m.devDetail
 	if d == nil || d.ID != m.detailID {
 		m.view.SetContent("loading " + m.detailID + "...")
